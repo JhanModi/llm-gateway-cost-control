@@ -1,0 +1,28 @@
+[project]
+name = "llm-gateway"
+version = "0.1.0"
+description = "OpenAI-compatible LLM gateway"
+requires-python = "==3.12.*"
+dependencies = [
+    "fastapi==0.163.2",
+    "uvicorn==0.54.0",
+    "httpx==0.28.1",
+    "pydantic==2.14.3",
+    "python-dotenv==1.2.4",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+]
+
+[tool.uv]
+package = false
+# Only resolve releases that have been public for at least two weeks.
+exclude-newer = "2026-11-18T00:00:00Z"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "live: hits the real configured upstream provider (run with LIVE=1)",
+]
