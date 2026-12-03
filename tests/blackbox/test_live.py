@@ -60,11 +60,14 @@ def _chat(url: str, model: str = "fast", prompt: str = SIMPLE_PROMPT, timeout: f
     )
 
 
-def _default_gateway(tmp_path):
+def _default_gateway(tmp_path, env: dict[str, str] | None = None):
     # Repo-root providers.toml (GATEWAY_PROVIDERS_FILE unset) and the real .env.
     return start_service(
-        "gateway.app:app", {}, tmp_path / "gateway.log", drop_env=("GATEWAY_PROVIDERS_FILE",)
+        "gateway.app:app", env or {}, tmp_path / "gateway.log", drop_env=("GATEWAY_PROVIDERS_FILE",)
     )
+
+
+RULES_V1 = {"GATEWAY_AUTO_ROUTER": "rules_v1"}
 
 
 def _assert_ok(resp: httpx.Response) -> None:
@@ -94,11 +97,11 @@ def test_live_premium_is_groq(tmp_path):
 
 def test_live_auto_simple_prompt_served_by_ollama(tmp_path):
     _require_ollama(_repo_provider("ollama")["model"])
-    svc = _default_gateway(tmp_path)
+    svc = _default_gateway(tmp_path, RULES_V1)
     try:
         resp = _chat(svc.url, model="auto", prompt=SIMPLE_PROMPT)
         _assert_ok(resp)
-        assert resp.headers["x-gateway-route"] == "auto>fast:short_simple"
+        assert resp.headers["x-gateway-route"] == "auto>fast:rules_v1/short_simple"
         assert resp.headers["x-gateway-provider"] == "ollama"
     finally:
         _stop(svc.process)
@@ -106,11 +109,11 @@ def test_live_auto_simple_prompt_served_by_ollama(tmp_path):
 
 def test_live_auto_complex_prompt_served_by_groq(tmp_path):
     _require_groq_key()
-    svc = _default_gateway(tmp_path)
+    svc = _default_gateway(tmp_path, RULES_V1)
     try:
         resp = _chat(svc.url, model="auto", prompt=COMPLEX_PROMPT)
         _assert_ok(resp)
-        assert resp.headers["x-gateway-route"] == "auto>premium:complex_ask"
+        assert resp.headers["x-gateway-route"] == "auto>premium:rules_v1/complex_ask"
         assert resp.headers["x-gateway-provider"] == "groq"
         assert "x-gateway-degraded" not in resp.headers
     finally:
@@ -140,5 +143,22 @@ def test_live_failover_dead_groq_to_ollama(tmp_path):
         _assert_ok(resp)
         assert resp.headers["x-gateway-provider"] == "ollama"
         assert resp.headers["x-gateway-attempts"] == "groq:connect_error,ollama:200"
+    finally:
+        _stop(svc.process)
+
+
+def test_live_llm_judge_decides_auto(tmp_path):
+    """Real qwen judge: a valid one-word verdict (or a safe premium fallback) is reported."""
+    _require_ollama(_repo_provider("ollama")["model"])
+    _require_groq_key()
+    # Generous judge timeout here: this test checks wiring, not the latency budget.
+    svc = _default_gateway(tmp_path, {"GATEWAY_AUTO_ROUTER": "llm_judge", "GATEWAY_JUDGE_TIMEOUT_MS": "10000"})
+    try:
+        resp = _chat(svc.url, model="auto", prompt=SIMPLE_PROMPT)
+        _assert_ok(resp)
+        route = resp.headers["x-gateway-route"]
+        assert route in ("auto>fast:llm_judge/verdict", "auto>premium:llm_judge/verdict"), route
+        log = svc.request_log(resp.headers["x-request-id"])
+        assert log["judge_outcome"] == "verdict" and isinstance(log["judge_ms"], int)
     finally:
         _stop(svc.process)

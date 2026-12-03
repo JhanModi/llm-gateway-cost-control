@@ -110,3 +110,17 @@ def test_missing_quality_refuses_to_start(tmp_path):
     p.pop("quality")
     out = _run_gateway_expecting_failure(write_providers_toml(tmp_path / "p.toml", [p]))
     assert "quality" in out
+
+
+@pytest.mark.parametrize(
+    "env, expected",
+    [
+        ({"GATEWAY_AUTO_ROUTER": "smart"}, "GATEWAY_AUTO_ROUTER must be one of"),
+        ({"GATEWAY_JUDGE_PROVIDER": "nope"}, "GATEWAY_JUDGE_PROVIDER 'nope' is not a provider"),
+        ({"GATEWAY_JUDGE_TIMEOUT_MS": "0"}, "GATEWAY_JUDGE_TIMEOUT_MS must be > 0"),
+    ],
+)
+def test_invalid_router_settings_refuse_to_start(tmp_path, env, expected):
+    p = provider_b("http://127.0.0.1:1")
+    out = _run_gateway_expecting_failure(write_providers_toml(tmp_path / "p.toml", [p]), env)
+    assert expected in out

@@ -48,6 +48,12 @@ class CircuitBreaker:
             return True
         return False
 
+    def is_closed(self) -> bool:
+        """Healthy right now? Read-only: never reserves the half-open trial
+        (used by side traffic such as the routing judge)."""
+        self._refresh()
+        return self.state == CLOSED
+
     def release(self) -> None:
         """Free an unfinished half-open trial (e.g. the request was cancelled)."""
         self._trial_in_flight = False

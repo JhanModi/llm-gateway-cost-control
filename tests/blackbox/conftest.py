@@ -212,6 +212,9 @@ GATEWAY_ENV_VARS = (
     "GATEWAY_BREAKER_THRESHOLD",
     "GATEWAY_BREAKER_COOLDOWN_S",
     "GATEWAY_DEFAULT_OUTPUT_RESERVE",
+    "GATEWAY_AUTO_ROUTER",
+    "GATEWAY_JUDGE_TIMEOUT_MS",
+    "GATEWAY_JUDGE_PROVIDER",
 )
 
 
@@ -248,6 +251,12 @@ class FakeAdmin:
         r = httpx.get(f"{self.url}/admin/stats", timeout=5)
         r.raise_for_status()
         return r.json()["request_count"]
+
+    def requests(self) -> list[dict]:
+        """Bodies of all chat requests since the last reset, oldest first."""
+        r = httpx.get(f"{self.url}/admin/requests", timeout=5)
+        r.raise_for_status()
+        return r.json()["requests"]
 
     def last_request(self) -> dict | None:
         r = httpx.get(f"{self.url}/admin/last_request", timeout=5)
@@ -336,6 +345,8 @@ BASE_GATEWAY_ENV = {
     "FAKE_A_KEY": "key-a",
     "GATEWAY_TOTAL_TIMEOUT_S": str(TOTAL_TIMEOUT_S),
     "GATEWAY_DEFAULT_OUTPUT_RESERVE": str(DEFAULT_OUTPUT_RESERVE),
+    # Explicit, so a GATEWAY_AUTO_ROUTER in the developer's .env never changes test routing.
+    "GATEWAY_AUTO_ROUTER": "rules_v1",
 }
 
 
@@ -402,6 +413,27 @@ def strict_gateway(fake_a_service, fake_b_service, tmp_path):
         [provider_a(fake_a_service.url), provider_b(fake_b_service.url)],
         {**BASE_GATEWAY_ENV, "GATEWAY_BREAKER_THRESHOLD": "1000"},
         tiers,
+    )
+    yield svc
+    _stop(svc.process)
+
+
+JUDGE_TIMEOUT_MS = 500
+
+
+@pytest.fixture(scope="session")
+def judge_gateway(fake_a_service, fake_b_service, tmp_path_factory):
+    """auto -> llm_judge. The judge asks fake a (first fast-class provider of the fast tier)."""
+    svc = start_gateway(
+        tmp_path_factory.mktemp("judge_gateway"),
+        [provider_a(fake_a_service.url), provider_b(fake_b_service.url)],
+        {
+            **BASE_GATEWAY_ENV,
+            "GATEWAY_BREAKER_THRESHOLD": "1000",
+            "GATEWAY_AUTO_ROUTER": "llm_judge",
+            "GATEWAY_JUDGE_TIMEOUT_MS": str(JUDGE_TIMEOUT_MS),
+        },
+        TIERS,
     )
     yield svc
     _stop(svc.process)

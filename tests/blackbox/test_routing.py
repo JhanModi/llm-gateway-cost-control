@@ -99,14 +99,14 @@ def test_allow_degraded_false_returns_503(strict_gateway, fake_a, fake_b):
 @pytest.mark.parametrize(
     "prompt, route, provider",
     [
-        ("What are your opening hours on Saturday?", "auto>fast:short_simple", "a"),
-        ("Translate 'thank you for your patience' into Spanish.", "auto>fast:simple_task", "a"),
+        ("What are your opening hours on Saturday?", "auto>fast:rules_v1/short_simple", "a"),
+        ("Translate 'thank you for your patience' into Spanish.", "auto>fast:rules_v1/simple_task", "a"),
         (
             "Analyze our Q3 churn step by step and compare the two retention plans.",
-            "auto>premium:complex_ask",
+            "auto>premium:rules_v1/complex_ask",
             "b",
         ),
-        ("```python\nprint(sum(range(10)))\n```\nWhat does this output?", "auto>premium:code", "b"),
+        ("```python\nprint(sum(range(10)))\n```\nWhat does this output?", "auto>premium:rules_v1/code", "b"),
     ],
 )
 def test_auto_routes_with_reason(client, gateway, prompt, route, provider):
@@ -119,7 +119,8 @@ def test_auto_routes_with_reason(client, gateway, prompt, route, provider):
     line = gateway.request_log(rid)
     assert line["requested_model"] == "auto"
     assert line["tier"] == route.split(">")[1].split(":")[0]
-    assert line["route_reason"] == route.split(":")[1]
+    assert line["route_reason"] == route.split("/")[1]
+    assert line["auto_router"] == "rules_v1"
 
 
 def test_auto_long_conversation_goes_premium(client):
@@ -127,7 +128,7 @@ def test_auto_long_conversation_goes_premium(client):
     for i in range(7):
         messages += [{"role": "user", "content": f"ok {i}"}, {"role": "assistant", "content": "ok"}]
     resp = client.post("/v1/chat/completions", json={"model": "auto", "messages": messages})
-    assert resp.headers["x-gateway-route"] == "auto>premium:long_conversation"
+    assert resp.headers["x-gateway-route"] == "auto>premium:rules_v1/long_conversation"
 
 
 def test_auto_is_deterministic(client):

@@ -22,6 +22,11 @@ TIER_NAMES = ("fast", "premium")
 AUTO = "auto"
 MODEL_NAMES = (AUTO, *TIER_NAMES)
 
+# Which router decides model="auto" (GATEWAY_AUTO_ROUTER).
+AUTO_ROUTERS = ("rules_v1", "rules_v2", "llm_judge", "always_premium", "always_fast")
+DEFAULT_AUTO_ROUTER = "rules_v1"
+DEFAULT_JUDGE_TIMEOUT_MS = 1000
+
 
 class ConfigError(RuntimeError):
     pass
@@ -61,6 +66,9 @@ class Settings:
     breaker_threshold: int
     breaker_cooldown_s: float
     default_output_reserve: int
+    auto_router: str = DEFAULT_AUTO_ROUTER
+    judge_timeout_ms: int = DEFAULT_JUDGE_TIMEOUT_MS
+    judge_provider: str | None = None   # None = first enabled fast-class provider of the fast tier
 
     def provider(self, name: str) -> ProviderConfig:
         return next(p for p in self.providers if p.name == name)
@@ -75,6 +83,18 @@ class Settings:
             if p.enabled and QUALITY_CLASSES.index(p.quality) >= min_rank:
                 out.append(p)
         return tuple(out)
+
+    def judge_provider_config(self) -> ProviderConfig | None:
+        """Provider the llm_judge asks: GATEWAY_JUDGE_PROVIDER, else the first enabled
+        fast-class provider in the fast tier. None if it is disabled / absent."""
+        if self.judge_provider:
+            p = self.provider(self.judge_provider)
+            return p if p.enabled else None
+        for name in self.tiers["fast"].providers:
+            p = self.provider(name)
+            if p.enabled and p.quality == "fast":
+                return p
+        return None
 
 
 def _env_number(name: str, default: float, cast=float, minimum: float = 0) -> Any:
@@ -189,6 +209,13 @@ def load_settings() -> Settings:
         reasons = ", ".join(f"{p.name}: {p.disabled_reason}" for p in providers)
         raise ConfigError(f"no usable providers ({reasons})")
 
+    auto_router = os.environ.get("GATEWAY_AUTO_ROUTER", "").strip() or DEFAULT_AUTO_ROUTER
+    if auto_router not in AUTO_ROUTERS:
+        raise ConfigError(f"GATEWAY_AUTO_ROUTER must be one of {list(AUTO_ROUTERS)}, got {auto_router!r}")
+    judge_provider = os.environ.get("GATEWAY_JUDGE_PROVIDER", "").strip() or None
+    if judge_provider is not None and judge_provider not in names:
+        raise ConfigError(f"GATEWAY_JUDGE_PROVIDER {judge_provider!r} is not a provider in {path}")
+
     return Settings(
         providers=providers,
         tiers=_parse_tiers(path, data.get("tiers"), set(names)),
@@ -196,6 +223,9 @@ def load_settings() -> Settings:
         breaker_threshold=_env_number("GATEWAY_BREAKER_THRESHOLD", 3, cast=int),
         breaker_cooldown_s=_env_number("GATEWAY_BREAKER_COOLDOWN_S", 30),
         default_output_reserve=_env_number("GATEWAY_DEFAULT_OUTPUT_RESERVE", 512, cast=int),
+        auto_router=auto_router,
+        judge_timeout_ms=_env_number("GATEWAY_JUDGE_TIMEOUT_MS", DEFAULT_JUDGE_TIMEOUT_MS, cast=int),
+        judge_provider=judge_provider,
     )
 
 

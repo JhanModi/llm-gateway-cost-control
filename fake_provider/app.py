@@ -19,9 +19,11 @@ Admin endpoints (runtime):
                                   usage.completion_tokens_details.reasoning_tokens
       truncate_at    int | null   simulate a context-window cut: finish_reason
                                   "length" with this many completion tokens
+      reply          str | null   fixed reply content instead of "Echo: <last user message>"
   POST /admin/reset          restore the startup (env) configuration, zero the stats
   GET  /admin/stats          {"request_count": N}
   GET  /admin/last_request   body + headers of the last chat request received
+  GET  /admin/requests       bodies of all chat requests since reset (oldest first, max 100)
 """
 
 from __future__ import annotations
@@ -58,6 +60,7 @@ class AdminConfig(BaseModel):
     invalid_json: bool = False
     reasoning: str | None = None
     truncate_at: int | None = None
+    reply: str | None = None
 
 
 class State:
@@ -70,6 +73,7 @@ class State:
             delay_ms=_env_int("FAKE_DELAY_MS") or 0,
         )
         self.last_request: dict[str, Any] | None = None
+        self.requests: list[dict[str, Any]] = []
         self.request_count = 0
 
 
@@ -120,6 +124,11 @@ async def admin_stats():
     return {"request_count": state.request_count}
 
 
+@app.get("/admin/requests")
+async def admin_requests():
+    return {"requests": state.requests}
+
+
 @app.get("/admin/last_request")
 async def admin_last_request():
     return {"request_count": state.request_count, "last_request": state.last_request}
@@ -146,6 +155,7 @@ async def chat_completions(request: Request):
 
     state.request_count += 1
     state.last_request = {"body": body, "headers": dict(request.headers)}
+    state.requests = (state.requests + [body])[-100:]
     cfg = state.config
 
     if cfg.delay_ms > 0:
@@ -176,7 +186,7 @@ async def chat_completions(request: Request):
         ),
         "",
     )
-    reply = f"Echo: {last_user}"
+    reply = cfg.reply if cfg.reply is not None else f"Echo: {last_user}"
 
     prompt_tokens = sum(
         4 + estimate_tokens(_content_text(m.get("content")))

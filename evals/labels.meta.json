@@ -1,0 +1,10 @@
+{
+  "note": "Fast-tier config the labels in routing.jsonl were judged against (evals.label, model=\"fast\"). Labels are only valid for this config.",
+  "labeled_in_commit": "9038d42",
+  "fast_tier": ["ollama", "groq"],
+  "fast_provider": {
+    "name": "ollama",
+    "model": "qwen3.5:4b",
+    "extra_body": {"reasoning_effort": "none", "keep_alive": -1}
+  }
+}

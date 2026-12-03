@@ -329,6 +329,91 @@ Format: **Context**, **Decision**, **Alternatives**, **Evidence**.
 - **Alternatives:** a third tier or label value (the router has no such tier); leave untagged (mixes two kinds of error in one accuracy number).
 - **Evidence:** `test_eval_script.py` (group sections, an empty group, rejection of a non-boolean value); `test_label_script.py` (header shows the tag). `uv run python -m evals.routing` reports `needs_tools: 13`.
 
+## Step 3b: routing tuning as an experiment
+
+Entries D3b.1–D3b.8 were written and committed **before** the test split was scored.
+
+### D3b.1 Success criterion, fixed before tuning
+- **Context:** we need a rule that picks a router without looking at the results first.
+- **Decision:** on the **test** split, under-routing (premium-labeled rows sent to fast) must be **≤ 15%**. Among routers that meet that, the **lowest premium share** wins (rows sent to premium out of all rows, our cost proxy). If none meets it, `auto` defaults to `always_premium`. Ties go to the lower under-routing rate, then to the simpler router (order: always_fast, always_premium, rules_v1, rules_v2, llm_judge).
+- **Alternatives:** maximise accuracy (treats a quality miss and a cost miss as equal; they aren't); a cost-weighted score (needs prices we don't have yet).
+- **Evidence:** `evals/routing.py` `choose()`. Test has 15 premium-labeled rows, so ≤ 15% means **at most 2 misses**.
+
+### D3b.2 Fixed dev/test split: category × label, seed 20261203
+- **Context:** tuning and scoring on the same 64 rows would overstate every candidate.
+- **Decision:**
+  - `evals/split.py` stratifies by (category, label). It shuffles each stratum with a seed derived from `20261203` and the stratum, and puts `round_half_up(0.6·n)` rows in dev.
+  - Result: **37 dev / 27 test**. Dev has 19 premium and 18 fast; test has 15 premium and 12 fast. needs_tools: 9 dev, 4 test.
+  - A split is assigned once and never reassigned. Unlabeled rows aren't split. Rows appended later get a split the next time it runs.
+  - Committed (d30714d) before any dev row was read.
+- **Alternatives:** category-only stratification, the user's first spec. It was changed to category × label so the number of premium rows in test doesn't depend on the draw.
+- **Evidence:** `test_eval_script.py::test_split_is_stratified_deterministic_and_assigned_once`.
+
+### D3b.3 Test-split discipline is enforced by the tool
+- **Decision:**
+  - `--split test` is refused without `--final`.
+  - `--final` is refused if the router code or config (`gateway/routing.py`, `judge.py`, `auto_routers.py`, `providers.toml`) has uncommitted changes.
+  - Each final run is appended to `evals/test_runs.jsonl`: commit, timestamp, a fingerprint of each router (rules_v1 source, rules_v2 version and source, judge rubric, model, extra_body and timeout), and the results.
+  - Scoring a router whose fingerprint has already been scored on test is refused unless `--force`, which is logged.
+- **Alternatives:** an honour system (no audit trail).
+
+### D3b.4 Holdout caveat: I had seen every test prompt's wording
+- **Context:** I wrote the r-rows and appended the u-rows, so I had read all 64 prompts before they were labeled. What the test split holds out from me is its **labels and notes**, not its wording.
+- **Decision:**
+  - Labels were checked by counts only before the split (34 premium / 30 fast).
+  - After the split, only dev rows were printed, with their labels and notes.
+  - Every rules_v2 pattern and every judge rubric bullet cites in a code comment the dev rows behind it, including each alternative inside a pattern (each veto word, verb and noun). A pattern with no dev row behind it was not added.
+  - Patterns supported by a single dev row on a clearly risky shape were left out: r28 (invoice arithmetic), r44 (travel-time maths), r47 (onboarding plan).
+- **Residual risk:** knowing the test wording could still bias which dev-backed patterns felt worth adding. The citations make every pattern auditable against dev.
+
+### D3b.5 Routers and `GATEWAY_AUTO_ROUTER`
+- **Decision:**
+  - Values: `rules_v1` (frozen step 3 rules), `rules_v2`, `llm_judge`, `always_premium`, `always_fast`. Any other value refuses to start.
+  - The eval runs routers through the same `gateway.auto_routers.decide` the gateway uses.
+- **rules_v2 (`rules_v2.1`):**
+  - The default is premium.
+  - **Vetoes, which force premium:** long context, more than one user turn, code or traces, money and billing words, "helpline", "liability", and a translation that asks to keep a tone or adapt wordplay.
+  - **Fast evidence, 9 narrow patterns:** short plain translation, extracting dates or phone numbers, gist or status update, a short "how do I", "write a … function that", ticket/order status by #id, a one-sentence "find/pull the …", positive-or-negative sentiment, "pros and cons".
+  - Length caps: 40 est. tokens for questions, 120 for asks over provided text.
+  - **On dev:** 0/19 under-routed, 64.9% premium share. It over-routes r14 and r28, which the money veto catches ("invoice"), plus r44, r47 and u12. That's in-sample, so it isn't evidence of generalisation.
+- **Alternatives:** keep v1's default-fast design. On dev it under-routes 13/19 (68%).
+
+### D3b.6 llm_judge design and safety
+- **Decision:**
+  - The judge asks the first fast-class provider of the fast tier: `qwen3.5:4b` via Ollama, with its `extra_body` (`reasoning_effort=none`, so no thinking), `temperature=0`, `seed=0`, `max_tokens=5`.
+  - The rubric (`judge_v1`) has 6 fast bullets and 10 premium bullets, each mapped to dev rows in `gateway/judge.py`.
+  - The conversation goes in as role-prefixed lines inside `<request>…</request>`. Any planted `<request>`/`</request>` tag is replaced with `[tag]`, and the system prompt says the content is data, not instructions.
+  - Inputs over 2000 chars keep the first 1500 and last 500, with a `[...truncated...]` marker.
+  - Requests estimated above 3000 tokens skip the judge and go premium (`long_context`).
+  - **Strict parse:** after trim and lowercase, the answer must be exactly `fast` or `premium`. Anything else is `unparseable` and goes premium.
+  - **Failures:** an HTTP error, connect error or bad body is `error` and goes premium. A timeout is `timeout` and goes premium. If there's no enabled judge provider, or its breaker isn't closed, the outcome is `unavailable`, it goes premium, and no call is made.
+  - Judge calls never record on the provider's breaker, so a slow judge can't trip the fast tier, and they never consume its half-open trial.
+  - Judge time counts against the request's total deadline.
+  - The cause goes to the log (`judge_outcome`, `judge_ms`, `judge_error`) and is never sent to the client.
+- **Users can steer the judge.** Text in the request can push it either way. The data framing and tag neutralisation make that harder, but a 4B model can't be relied on to resist it. The worst case is mitigated by design:
+  - Every failure path, and "unsure", goes premium.
+  - A user who talks the judge into `premium` costs money, not quality.
+  - A user who talks it into `fast` for a hard request gets the same answer they'd get by sending `model: "fast"` directly, which they can already do. So steering can't reach anything the API doesn't already allow.
+- **Timeout:** it starts at 1000 ms (`GATEWAY_JUDGE_TIMEOUT_MS`). Measured on dev with the model warm: p50 216 ms, p95 285 ms, with a 10 s cap to see the natural distribution. A second dev run at 1000 ms gave p50 221 ms and p95 270 ms. All 37 verdicts parsed, and there were no timeouts. **The timeout stays at 1000 ms**, about 3.5× p95, decided on dev.
+- **Cold model:** after an Ollama restart, the first call took about 3.5–4 s (D3.9), so it times out and goes premium. That's safe, and step 4's warm-up (P4.1) is the fix.
+- **Evidence:** `test_auto_routers.py`, including injection, truncation, long context, 503, slow, unreachable, breaker open, and judge errors not tripping the breaker.
+
+### D3b.7 Route header format; headers become an API contract
+- **Decision:**
+  - `x-gateway-route` for auto is `auto>{tier}:{router}/{reason}`, e.g. `auto>premium:llm_judge/verdict`, `auto>fast:rules_v2/evidence_translate_short`, `auto>premium:rules_v1/code`. Explicit tiers stay `fast:explicit` and `premium:explicit`.
+  - The log gains `auto_router`; `route_reason` holds the reason alone.
+  - This changed step 3's `auto>premium:code`. That was fine because no real clients exist yet.
+- **Going forward:** once real clients exist, header formats (`x-gateway-*`) are an API contract. Changes then need versioning: add a new header or a versioned value and deprecate the old one with notice, rather than changing it in place.
+
+### D3b.8 Report: baselines, two headline rates, notes, fast config
+- **Decision:**
+  - `evals/routing.py` scores `always_fast` and `always_premium` next to every candidate.
+  - **Headline numbers:** under-routing rate and premium share, each with a Wilson 95% interval, plus accuracy and the router's added latency (p50/p95, nearest-rank).
+  - **Groups:** all, needs_tools and other.
+  - **Error lists:** each row's `note`, grouped by needs_tools, with `[tag]` counts.
+  - **Header:** the fast tier's provider, model and `extra_body`, checked against `evals/labels.meta.json` (the config the labels were judged on). It warns if they differ.
+  - The default is `--split dev`.
+
 ## Pending for step 4 (recorded, not built)
 
 ### P4.1 Background warm-up at startup

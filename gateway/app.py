@@ -1,4 +1,4 @@
-"""OpenAI-compatible LLM gateway (step 3: tiers, auto routing, context guard)."""
+"""OpenAI-compatible LLM gateway (step 3: tiers, auto routing, context guard; 3b: auto routers)."""
 
 from __future__ import annotations
 
@@ -19,7 +19,8 @@ from gateway.config import AUTO, MODEL_NAMES, Settings, load_settings
 from gateway.errors import GatewayError, error_body, error_response, internal_error, invalid_request
 from gateway.logs import log_event, log_exception, log_request, setup_logging
 from gateway.router import Attempt, route
-from gateway.routing import classify, estimate_prompt_tokens
+from gateway.auto_routers import decide
+from gateway.routing import estimate_prompt_tokens
 
 # Optional OpenAI params forwarded upstream unchanged (max tokens handled separately).
 FORWARDED_PARAMS = (
@@ -99,6 +100,15 @@ async def lifespan(app: FastAPI):
     ]
     if disabled:
         log_event("warning", "providers_disabled", {"providers": disabled})
+    startup = {"auto_router": settings.auto_router}
+    if settings.auto_router == "llm_judge":
+        judge_provider = settings.judge_provider_config()
+        startup["judge_provider"] = judge_provider.name if judge_provider else None
+        startup["judge_timeout_ms"] = settings.judge_timeout_ms
+        if judge_provider is None:
+            log_event("warning", "judge_unavailable",
+                      {"detail": "no enabled judge provider; llm_judge will route everything to premium"})
+    log_event("info", "auto_router", startup)
     app.state.client = httpx.AsyncClient()
     try:
         yield
@@ -270,9 +280,23 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
     est_tokens = estimate_prompt_tokens(messages)
 
     if body.model == AUTO:
-        decision = classify(messages)
-        tier, route_label = decision.tier, f"auto>{decision.tier}:{decision.reason}"
+        decision = await decide(
+            settings.auto_router,
+            messages,
+            settings=settings,
+            client=request.app.state.client,
+            breakers=request.app.state.breakers,
+            deadline=request.state.start + settings.total_timeout_s,
+        )
+        tier, route_label = decision.tier, decision.route_label
+        log["auto_router"] = decision.router
         log["route_reason"] = decision.reason
+        if decision.judge is not None:
+            log["judge_outcome"] = decision.judge.outcome
+            log["judge_ms"] = decision.judge.latency_ms
+            if decision.judge.error:
+                # Upstream detail stays in logs only (CLAUDE.md: never returned to clients).
+                log["judge_error"] = decision.judge.error
     else:
         tier, route_label = body.model, f"{body.model}:explicit"
         log["route_reason"] = "explicit"
