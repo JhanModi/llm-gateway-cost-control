@@ -105,6 +105,19 @@ uv run python -m evals.routing
 - Unlabeled rows are counted but not shown.
 - Rows may use `"prompt": "..."` instead of `messages`, and `id`/`category` are optional.
 
+### Labeling helper
+With the gateway running (`uv run uvicorn gateway.app:app --host 127.0.0.1 --port 8000`):
+```
+uv run python -m evals.label
+```
+- Walks unlabeled rows in order, sends each through the gateway with `model="fast"`,
+  and shows the answer, latency and serving provider. Label from what fast actually produced.
+- Keys (then Enter): `f` fast, `p` premium, `c` also fetch premium for comparison,
+  `s` skip, `q` quit. After `f`/`p` an optional one-line note is saved as `"note"`.
+- Each label is saved immediately; quitting loses nothing. It never uses `model="auto"`
+  and never shows the classifier's decision.
+- `--url` or `GATEWAY_URL` (default `http://127.0.0.1:8000/v1`), `--file` for another JSONL.
+
 ## Providers: `providers.toml`
 Providers and tiers live in `providers.toml`. The path is set by `GATEWAY_PROVIDERS_FILE`
 (default `providers.toml`). Keys stay in `.env`, and each provider names its variable.
@@ -194,7 +207,7 @@ at startup) and `upstream_auth_failed` (ERROR).
 gateway/         the service (FastAPI + httpx); routing.py = token estimate + auto classifier
 fake_provider/   controllable fake OpenAI endpoint used by the tests
 examples/        quickstart using the official openai SDK
-evals/           routing eval (routing.jsonl + routing.py)
+evals/           routing eval (routing.jsonl, routing.py, label.py)
 docs/            decisions.md: one entry per design decision
 tests/blackbox/  tests that only talk HTTP to the running processes
 providers.toml   providers and tiers

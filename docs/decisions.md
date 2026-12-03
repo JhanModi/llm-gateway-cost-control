@@ -283,3 +283,41 @@ Format: **Context**, **Decision**, **Alternatives**, **Evidence**.
   - `allow_degraded = false` and Retry-After tests run on fresh gateways.
 - **Alternatives:** separate gateways per feature (slower suite).
 - **Evidence:** the full suite passes; see the step 3 summary.
+
+## Step 3 follow-up: labeling the routing eval
+
+### D3.13 Labels are judged from the fast tier's actual output
+- **Context:** a label means "the fast tier is good enough for this prompt" or "it isn't". Guessing that from the prompt alone tends to over-label anything that sounds hard as premium, and anything that sounds easy as fast.
+- **Decision:**
+  - `uv run python -m evals.label` walks the unlabeled rows in file order, including appended ones. For each row it sends the conversation through the running gateway with `model="fast"` and shows the answer, the latency and which provider served it. The label is judged from that answer.
+  - `c` also fetches `model="premium"` for comparison: side by side at 110+ columns, stacked when narrower. It is fetched at most once per row.
+  - It never sends `model="auto"` and never shows a route or reason code, so the classifier can't bias the labels.
+  - After `f` or `p`, an optional one-line `note` is saved to the row.
+  - Each label is saved immediately. The tool re-reads the file, rewrites only that row's line and replaces the file atomically. Rows appended in an editor mid-session are kept, and every other line stays byte-identical.
+  - The tool is an HTTP client only and imports nothing from `gateway/`. If the gateway is unreachable, it prints the exact `uv run uvicorn …` command for the configured URL.
+- **Caveats:**
+  - If ollama fails, the fast tier fails over to groq, so the "fast answer" may come from a premium model. Every answer shows `served by …` and its attempts. Labels judged on a groq answer should be redone.
+  - The first request after an Ollama restart is a cold start of about 4 s. That isn't representative of fast-tier latency.
+- **Alternatives:** label from the prompt text alone (guesswork); label from `auto` (biased by the classifier); single-keypress input via `msvcrt` (Windows-only, and can't be driven from a test).
+- **Evidence:** `test_label_script.py` checks that labels and notes persist after quitting, untouched rows stay byte-identical, multi-line prompts survive the rewrite, the gateway only ever sees `requested_model == "fast"`, premium is called only on `c`, and an unreachable gateway prints the start command.
+
+### D3.14 User-written eval rows are appended unlabeled
+- **Context:** the user supplied 14 prompts of their own: support, account and internal-ops requests, several assuming tools or data the gateway doesn't have.
+- **Decision:** they are appended as `u01`–`u14` in the user's order, with `category: "user_added"` so that a category picked by us can't pre-judge them. `label` is empty and the text is verbatim apart from removing the list numbers. Prompt 11 keeps its line breaks.
+- **Alternatives:** file them under the existing categories (that's a judgement call the user should make while labeling).
+- **Evidence:** `evals/routing.jsonl`; `uv run python -m evals.routing` reports 64 rows, 0 labeled.
+
+## Pending for step 4 (recorded, not built)
+
+### P4.1 Background warm-up at startup
+- **Context:** after an Ollama restart, the first fast-tier request takes about 3.5–4 s, and 38 s on one cold-disk load (D3.9). That's close to the 45 s total deadline.
+- **Proposal:** at gateway startup, send a 1-token request to each provider that has `keep_alive` in its `extra_body`, as a background task. It must not delay readiness, and a failure is logged, not fatal.
+- **Open:** whether to also re-warm when the breaker closes after an outage.
+
+### P4.2 Return the most complete truncated reply
+- **Context:** when every provider's reply is cut off by its context window, the router returns the first truncated reply (D3.5).
+- **Proposal:** keep the truncated reply with the most `completion_tokens` (tie: earlier in tier order), and still send `x-gateway-truncated: context_window`.
+
+### P4.3 Non-English routing keywords
+- **Context:** the classifier's keyword rules are English-only. For example, the French row's `pourquoi` ("why") won't match the `why` rule.
+- **Proposal:** none yet. Wait for the labeled eval data. If the under-routed non-English rows show keyword misses, add per-language keyword lists. Otherwise, rely on length and structure signals.
