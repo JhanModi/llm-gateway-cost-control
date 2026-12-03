@@ -104,6 +104,9 @@ uv run python -m evals.routing
   (fast was enough, sent to premium = wasted cost).
 - Unlabeled rows are counted but not shown.
 - Rows may use `"prompt": "..."` instead of `messages`, and `id`/`category` are optional.
+- `"needs_tools": true` marks requests that need data access or actions (order lookups,
+  account changes, internal docs). Accuracy and the error lists are reported for all rows,
+  needs_tools rows, and the rest.
 
 ### Labeling helper
 With the gateway running (`uv run uvicorn gateway.app:app --host 127.0.0.1 --port 8000`):

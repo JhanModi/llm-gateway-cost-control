@@ -220,7 +220,8 @@ def _width() -> int:
 def show_row(row: Row, position: int, remaining: int) -> None:
     w = min(_width(), 120)
     print("\n" + "=" * w)
-    print(f"row {row.display_id}   category: {row.category}   ({position} of {remaining} unlabeled)")
+    tools = "   needs_tools: yes" if row.obj.get("needs_tools") is True else ""
+    print(f"row {row.display_id}   category: {row.category}{tools}   ({position} of {remaining} unlabeled)")
     print("=" * w)
     for m in row.messages:
         print(f"[{m.get('role', '?')}]")

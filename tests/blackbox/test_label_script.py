@@ -22,7 +22,8 @@ ROWS = [
      "messages": [{"role": "user", "content": "compare these two plans"}], "label": ""},
     {"prompt": MULTILINE, "label": ""},  # appended-style row: no id, no category
     {"id": "r4", "category": "code",
-     "messages": [{"role": "user", "content": "मेरा पासवर्ड रीसेट नहीं हो रहा"}], "label": ""},
+     "messages": [{"role": "user", "content": "मेरा पासवर्ड रीसेट नहीं हो रहा"}], "label": "",
+     "needs_tools": True},
 ]
 
 
@@ -69,6 +70,7 @@ def test_labels_saved_with_notes_skips_and_quit(gateway, fake_a, fake_b, eval_fi
     assert "Echo: how do I reset my password" in out
     assert "FAST tier answer" in out and " ms" in out and "served by a" in out
     assert "already labeled" not in out
+    assert "needs_tools: yes" not in out.split("row r2")[0]       # untagged rows show no tag
     assert "unknown key 'x'" in out
     assert "skipped line 4" in out
 
@@ -103,6 +105,7 @@ def test_non_latin_prompt_and_eof_quits_cleanly(gateway, fake_a, fake_b, tmp_pat
     proc = _run(f, f"{gateway.url}/v1", "")                    # EOF at the first prompt
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "मेरा पासवर्ड" in proc.stdout
+    assert "needs_tools: yes" in proc.stdout
     assert f.read_bytes() == before
 
 

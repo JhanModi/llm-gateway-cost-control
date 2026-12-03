@@ -307,6 +307,28 @@ Format: **Context**, **Decision**, **Alternatives**, **Evidence**.
 - **Alternatives:** file them under the existing categories (that's a judgement call the user should make while labeling).
 - **Evidence:** `evals/routing.jsonl`; `uv run python -m evals.routing` reports 64 rows, 0 labeled.
 
+### D3.15 `needs_tools` tag; eval reports three groups
+- **Context:** some prompts ask for data access or actions the gateway can't perform, such as looking up an order, revoking access or reading internal docs. Neither tier can actually do these, so routing accuracy on them means something different. The router still has only two tiers, so labels stay `fast` or `premium`.
+- **Decision:**
+  - Rows that need external records or actions get `"needs_tools": true`. A missing tag means false, and any value other than true or false makes the eval exit with code 2. This is a fact about the request, not a routing judgment, so we tag it ourselves.
+  - `evals.routing` reports accuracy, the confusion matrix and the under- and over-routed lists for **all rows**, **needs_tools rows** and **other rows**. Accuracy by category and the reason codes stay all-rows only.
+  - `evals.label` shows `needs_tools: yes` in the row header.
+- **Rule used for tagging:** the request depends on records or systems that aren't in the prompt (a specific order, ticket, account, bill, customer record, report, internal docs or codebase) or asks for an action on them. General company or product questions (plans, prices, discounts, shipping, helpline, location, refund policy) and how-to questions are not tagged. A model can answer those generically or point to the right place.
+- **Tagged (13):**
+  - r02: why order #48213 is late.
+  - r08: a double charge on the user's card.
+  - r20: why this month's bill went up (French).
+  - r49: changing the shipping address of order 55102.
+  - u04, u06, u07, u09, u10, u11, u13, u14, as listed by the user.
+  - u12: "check the documentations" to find the double-charge bug. It meets the same rule as u07, and is flagged to the user in case leaving it off the list was deliberate.
+- **Not tagged, borderline:**
+  - r04 (VAT invoice): a question about whether it's possible.
+  - r17 (Spanish refund): a policy question, like u08.
+  - r50 (webhook failures): troubleshooting from what's in the conversation.
+  - u01–u03, u05, u08: company FAQ.
+- **Alternatives:** a third tier or label value (the router has no such tier); leave untagged (mixes two kinds of error in one accuracy number).
+- **Evidence:** `test_eval_script.py` (group sections, an empty group, rejection of a non-boolean value); `test_label_script.py` (header shows the tag). `uv run python -m evals.routing` reports `needs_tools: 13`.
+
 ## Pending for step 4 (recorded, not built)
 
 ### P4.1 Background warm-up at startup

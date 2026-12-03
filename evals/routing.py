@@ -7,6 +7,11 @@ Each JSONL row: {"id": ..., "category": ..., "messages": [...], "label": "fast" 
 - "id" and "category" are optional; extra fields are ignored.
 - Rows with an empty or missing label are counted but NOT classified or shown,
   so routing output can't bias the labeling.
+- "needs_tools": true marks requests that need data access or actions the gateway
+  can't perform (a fact about the request, not a routing judgment). Missing = false.
+
+Accuracy and the error lists are reported for three groups: all rows,
+needs_tools rows, and the rest.
 
 Reports accuracy, a confusion matrix, and the two error types separately:
   under-routed: label premium, routed fast    -> quality risk
@@ -35,6 +40,7 @@ class Row:
     category: str
     messages: list[dict]
     label: str  # "" = unlabeled
+    needs_tools: bool = False
 
 
 class EvalFileError(Exception):
@@ -67,12 +73,16 @@ def load_rows(path: Path) -> list[Row]:
         if label and label not in TIERS:
             raise EvalFileError(f"line {lineno}: label must be 'fast', 'premium' or empty, got {label!r}")
 
+        needs_tools = obj.get("needs_tools", False)
+        if not isinstance(needs_tools, bool):
+            raise EvalFileError(f"line {lineno}: needs_tools must be true or false, got {needs_tools!r}")
+
         row_id = str(obj.get("id") or f"line{lineno}")
         if row_id in seen_ids:
             raise EvalFileError(f"line {lineno}: duplicate id {row_id!r}")
         seen_ids.add(row_id)
 
-        rows.append(Row(row_id, str(obj.get("category") or "uncategorized"), messages, label))
+        rows.append(Row(row_id, str(obj.get("category") or "uncategorized"), messages, label, needs_tools))
     return rows
 
 
@@ -84,53 +94,72 @@ def _preview(messages: list[dict]) -> str:
     return text if len(text) <= PREVIEW_CHARS else text[: PREVIEW_CHARS - 1] + "…"
 
 
-def report(rows: list[Row], out=sys.stdout) -> int:
-    labeled = [r for r in rows if r.label]
-    unlabeled = len(rows) - len(labeled)
-    p = lambda *a: print(*a, file=out)  # noqa: E731
+Result = tuple[Row, str, str]  # (row, routed tier, reason)
 
-    p(f"rows: {len(rows)}   labeled: {len(labeled)}   unlabeled: {unlabeled}")
-    if not labeled:
-        p('\nNo labeled rows yet. Set "label" to "fast" or "premium" and re-run.')
-        return 0
+GROUPS = (
+    ("all rows", lambda r: True),
+    ("needs_tools rows", lambda r: r.needs_tools),
+    ("other rows (no needs_tools)", lambda r: not r.needs_tools),
+)
 
-    results = []
-    for r in labeled:
-        d = classify(r.messages)
-        results.append((r, d.tier, d.reason))
 
+def _group_report(title: str, results: list[Result], p) -> None:
+    p(f"\n=== {title}: {len(results)} labeled ===")
+    if not results:
+        p("  (no labeled rows in this group)")
+        return
     correct = sum(1 for r, pred, _ in results if pred == r.label)
-    p(f"\naccuracy: {correct}/{len(results)} = {correct / len(results):.1%}")
+    p(f"accuracy: {correct}/{len(results)} = {correct / len(results):.1%}")
 
     matrix = Counter((r.label, pred) for r, pred, _ in results)
-    p("\nconfusion matrix (rows = label, columns = routed to)")
+    p("confusion matrix (rows = label, columns = routed to)")
     p(f"{'':>16}{'fast':>10}{'premium':>10}")
     for label in TIERS:
         p(f"{'label ' + label:>16}{matrix[(label, 'fast')]:>10}{matrix[(label, 'premium')]:>10}")
 
     under = [(r, reason) for r, pred, reason in results if r.label == "premium" and pred == "fast"]
     over = [(r, reason) for r, pred, reason in results if r.label == "fast" and pred == "premium"]
-    n_premium = sum(1 for r in labeled if r.label == "premium")
-    n_fast = len(labeled) - n_premium
+    n_premium = sum(1 for r, _, _ in results if r.label == "premium")
+    n_fast = len(results) - n_premium
 
-    p(f"\nUNDER-routed (needed premium, sent to fast = quality risk): {len(under)}/{n_premium}")
+    p(f"UNDER-routed (needed premium, sent to fast = quality risk): {len(under)}/{n_premium}")
     for r, reason in under:
         p(f"  {r.id:<8} {r.category:<22} {reason:<20} {_preview(r.messages)}")
-    p(f"\nOVER-routed (fast was enough, sent to premium = wasted cost): {len(over)}/{n_fast}")
+    p(f"OVER-routed (fast was enough, sent to premium = wasted cost): {len(over)}/{n_fast}")
     for r, reason in over:
         p(f"  {r.id:<8} {r.category:<22} {reason:<20} {_preview(r.messages)}")
+
+
+def report(rows: list[Row], out=sys.stdout) -> int:
+    labeled = [r for r in rows if r.label]
+    unlabeled = len(rows) - len(labeled)
+    n_tools = sum(1 for r in rows if r.needs_tools)
+    p = lambda *a: print(*a, file=out)  # noqa: E731
+
+    p(f"rows: {len(rows)}   labeled: {len(labeled)}   unlabeled: {unlabeled}   needs_tools: {n_tools}")
+    if not labeled:
+        p('\nNo labeled rows yet. Set "label" to "fast" or "premium" and re-run.')
+        return 0
+
+    results: list[Result] = []
+    for r in labeled:
+        d = classify(r.messages)
+        results.append((r, d.tier, d.reason))
+
+    for title, keep in GROUPS:
+        _group_report(title, [res for res in results if keep(res[0])], p)
 
     by_cat: dict[str, list[bool]] = defaultdict(list)
     for r, pred, _ in results:
         by_cat[r.category].append(pred == r.label)
-    p("\naccuracy by category")
+    p("\naccuracy by category (all rows)")
     for cat in sorted(by_cat):
         ok = by_cat[cat]
         p(f"  {cat:<24} {sum(ok)}/{len(ok)}")
 
     by_reason = Counter(reason for _, _, reason in results)
     wrong_by_reason = Counter(reason for r, pred, reason in results if pred != r.label)
-    p("\nreason codes (wrong / used)")
+    p("\nreason codes, all rows (wrong / used)")
     for reason, n in by_reason.most_common():
         p(f"  {reason:<24} {wrong_by_reason[reason]}/{n}")
     return 0
