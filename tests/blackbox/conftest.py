@@ -180,7 +180,12 @@ def _toml_value(v: Any) -> str:
     raise TypeError(f"unsupported TOML value: {v!r}")
 
 
-def write_providers_toml(path: Path, providers: list[dict]) -> Path:
+def default_tiers(providers: list[dict]) -> dict:
+    names = [p["name"] for p in providers]
+    return {"fast": {"providers": names}, "premium": {"providers": names}}
+
+
+def write_providers_toml(path: Path, providers: list[dict], tiers: dict | None = None) -> Path:
     out = []
     for p in providers:
         out.append("[[providers]]")
@@ -192,6 +197,11 @@ def write_providers_toml(path: Path, providers: list[dict]) -> Path:
             for k, v in p["extra_body"].items():
                 out.append(f"{k} = {_toml_value(v)}")
         out.append("")
+    for name, tier in (tiers if tiers is not None else default_tiers(providers)).items():
+        out.append(f"[tiers.{name}]")
+        for k, v in tier.items():
+            out.append(f"{k} = {_toml_value(v)}")
+        out.append("")
     path.write_text("\n".join(out), encoding="utf-8")
     return path
 
@@ -201,13 +211,17 @@ GATEWAY_ENV_VARS = (
     "GATEWAY_TOTAL_TIMEOUT_S",
     "GATEWAY_BREAKER_THRESHOLD",
     "GATEWAY_BREAKER_COOLDOWN_S",
+    "GATEWAY_DEFAULT_OUTPUT_RESERVE",
 )
 
 
 def start_gateway(
-    tmp_dir: Path, providers: list[dict], env: dict[str, str] | None = None
+    tmp_dir: Path,
+    providers: list[dict],
+    env: dict[str, str] | None = None,
+    tiers: dict | None = None,
 ) -> Service:
-    toml_path = write_providers_toml(tmp_dir / "providers.toml", providers)
+    toml_path = write_providers_toml(tmp_dir / "providers.toml", providers, tiers)
     overrides = {"GATEWAY_PROVIDERS_FILE": str(toml_path), **(env or {})}
     return start_service(
         "gateway.app:app", overrides, tmp_dir / "gateway.log", drop_env=GATEWAY_ENV_VARS
@@ -280,6 +294,14 @@ def fake_b(fake_b_service) -> FakeAdmin:
 # Extra body configured on provider b in the main test gateway.
 B_EXTRA_BODY = {"seed": 7, "reasoning_effort": "none"}
 
+# a: fast class, small window. b: premium class, bigger window.
+A_CONTEXT_TOKENS = 1000
+B_CONTEXT_TOKENS = 8000
+DEFAULT_OUTPUT_RESERVE = 512
+
+# fast = [a, b], premium = [b, a]
+TIERS = {"fast": {"providers": ["a", "b"]}, "premium": {"providers": ["b", "a"]}}
+
 
 def provider_a(url: str, **over) -> dict:
     return {
@@ -289,6 +311,8 @@ def provider_a(url: str, **over) -> dict:
         "model": "model-a",
         "max_tokens_param": "max_tokens",
         "timeout_s": PROVIDER_TIMEOUT_S,
+        "quality": "fast",
+        "max_context_tokens": A_CONTEXT_TOKENS,
         **over,
     }
 
@@ -301,6 +325,8 @@ def provider_b(url: str, **over) -> dict:
         "model": "model-b",
         "max_tokens_param": "max_completion_tokens",
         "timeout_s": PROVIDER_TIMEOUT_S,
+        "quality": "premium",
+        "max_context_tokens": B_CONTEXT_TOKENS,
         "extra_body": B_EXTRA_BODY,
         **over,
     }
@@ -309,6 +335,7 @@ def provider_b(url: str, **over) -> dict:
 BASE_GATEWAY_ENV = {
     "FAKE_A_KEY": "key-a",
     "GATEWAY_TOTAL_TIMEOUT_S": str(TOTAL_TIMEOUT_S),
+    "GATEWAY_DEFAULT_OUTPUT_RESERVE": str(DEFAULT_OUTPUT_RESERVE),
 }
 
 
@@ -325,6 +352,7 @@ def gateway(fake_a_service, fake_b_service, tmp_path_factory):
         tmp_path_factory.mktemp("gateway"),
         [provider_a(fake_a_service.url), provider_b(fake_b_service.url)],
         {**BASE_GATEWAY_ENV, "GATEWAY_BREAKER_THRESHOLD": "1000"},
+        TIERS,
     )
     yield svc
     _stop(svc.process)
@@ -344,6 +372,7 @@ def breaker_gateway(fake_a_service, fake_b_service, tmp_path):
             "GATEWAY_BREAKER_THRESHOLD": "3",
             "GATEWAY_BREAKER_COOLDOWN_S": str(BREAKER_COOLDOWN_S),
         },
+        TIERS,
     )
     yield svc
     _stop(svc.process)
@@ -359,3 +388,20 @@ def client(gateway, fake_a, fake_b):
 def breaker_client(breaker_gateway, fake_a, fake_b):
     with httpx.Client(base_url=breaker_gateway.url, timeout=15) as c:
         yield c
+
+
+@pytest.fixture
+def strict_gateway(fake_a_service, fake_b_service, tmp_path):
+    """Fresh gateway whose premium tier forbids degrading to a fast provider."""
+    tiers = {
+        "fast": {"providers": ["a", "b"]},
+        "premium": {"providers": ["b", "a"], "allow_degraded": False},
+    }
+    svc = start_gateway(
+        tmp_path,
+        [provider_a(fake_a_service.url), provider_b(fake_b_service.url)],
+        {**BASE_GATEWAY_ENV, "GATEWAY_BREAKER_THRESHOLD": "1000"},
+        tiers,
+    )
+    yield svc
+    _stop(svc.process)

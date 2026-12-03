@@ -87,3 +87,26 @@ def test_duplicate_names_refuse_to_start(tmp_path):
     p = provider_b("http://127.0.0.1:1")
     out = _run_gateway_expecting_failure(write_providers_toml(tmp_path / "p.toml", [p, p]))
     assert "duplicate provider names" in out
+
+
+@pytest.mark.parametrize(
+    "tiers, expected",
+    [
+        ({"fast": {"providers": ["b"]}}, "missing [tiers.premium]"),
+        ({"fast": {"providers": ["b"]}, "premium": {"providers": ["nope"]}}, "unknown providers"),
+        ({"fast": {"providers": []}, "premium": {"providers": ["b"]}}, "non-empty list"),
+        ({"fast": {"providers": ["b"]}, "premium": {"providers": ["b"]},
+          "turbo": {"providers": ["b"]}}, "unknown tiers"),
+    ],
+)
+def test_invalid_tiers_refuse_to_start(tmp_path, tiers, expected):
+    p = provider_b("http://127.0.0.1:1")
+    out = _run_gateway_expecting_failure(write_providers_toml(tmp_path / "p.toml", [p], tiers))
+    assert expected in out
+
+
+def test_missing_quality_refuses_to_start(tmp_path):
+    p = provider_b("http://127.0.0.1:1")
+    p.pop("quality")
+    out = _run_gateway_expecting_failure(write_providers_toml(tmp_path / "p.toml", [p]))
+    assert "quality" in out

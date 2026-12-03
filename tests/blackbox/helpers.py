@@ -15,9 +15,9 @@ GATEWAY_HEADERS = (
 UPSTREAM_MARKER = "FAKE-UPSTREAM-DETAIL"
 
 
-def chat_body(content: str = "Hello, gateway!", **extra) -> dict:
+def chat_body(content: str = "Hello, gateway!", model: str = "fast", **extra) -> dict:
     return {
-        "model": "gpt-whatever",
+        "model": model,
         "messages": [{"role": "user", "content": content}],
         **extra,
     }

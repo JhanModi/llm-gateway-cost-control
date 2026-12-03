@@ -15,6 +15,10 @@ Admin endpoints (runtime):
       error_code     str | null   error.code in the error body
       retry_after    str | null   Retry-After header on failures (default: none)
       invalid_json   bool         reply 200 with a non-JSON body
+      reasoning      str | null   add message.reasoning / reasoning_content and
+                                  usage.completion_tokens_details.reasoning_tokens
+      truncate_at    int | null   simulate a context-window cut: finish_reason
+                                  "length" with this many completion tokens
   POST /admin/reset          restore the startup (env) configuration, zero the stats
   GET  /admin/stats          {"request_count": N}
   GET  /admin/last_request   body + headers of the last chat request received
@@ -52,6 +56,8 @@ class AdminConfig(BaseModel):
     error_code: str | None = None
     retry_after: str | None = None
     invalid_json: bool = False
+    reasoning: str | None = None
+    truncate_at: int | None = None
 
 
 class State:
@@ -180,22 +186,29 @@ async def chat_completions(request: Request):
     completion_tokens = estimate_tokens(reply)
     model = body.get("model", "fake-model")
 
+    finish_reason = "stop"
+    if cfg.truncate_at is not None:
+        completion_tokens = cfg.truncate_at
+        reply = reply[: max(1, cfg.truncate_at * 4)]
+        finish_reason = "length"
+
+    message: dict[str, Any] = {"role": "assistant", "content": reply}
+    usage: dict[str, Any] = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    }
+    if cfg.reasoning is not None:
+        message["reasoning"] = cfg.reasoning
+        message["reasoning_content"] = cfg.reasoning
+        usage["completion_tokens_details"] = {"reasoning_tokens": estimate_tokens(cfg.reasoning)}
+
     digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:24]
     return {
         "id": f"chatcmpl-fake-{digest}",
         "object": "chat.completion",
         "created": FAKE_CREATED,
         "model": model,
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": reply},
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens,
-        },
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+        "usage": usage,
     }

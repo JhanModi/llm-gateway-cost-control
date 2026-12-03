@@ -32,6 +32,10 @@ Built in small, numbered steps.
 - Upstream error messages are never returned to clients. Log them with the
   `request_id`; return the gateway's own message and code.
 
+## Decisions log
+- Every step appends its decisions to `docs/decisions.md`: one short entry per
+  decision with context, decision, alternatives, evidence.
+
 ## Definition of done (every step)
 - All tests passing (actually run them — never claim done without running).
 - A short summary of what changed.

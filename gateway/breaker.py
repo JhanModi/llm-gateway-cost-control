@@ -75,6 +75,18 @@ class CircuitBreaker:
         self.reason = reason
         self.open_until = self._clock() + duration_s
 
+    def retry_in_s(self) -> float | None:
+        """Seconds until a request may be tried again, or None if it may be tried now.
+
+        A half-open breaker whose single trial is in flight reports 1s.
+        """
+        self._refresh()
+        if self.state == OPEN:
+            return max(0.0, self.open_until - self._clock())
+        if self.state == HALF_OPEN and self._trial_in_flight:
+            return 1.0
+        return None
+
     def snapshot(self) -> dict:
         self._refresh()
         retry_in = None

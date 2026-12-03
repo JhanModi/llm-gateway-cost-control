@@ -1,4 +1,4 @@
-"""OpenAI-compatible LLM gateway (step 2: multiple providers, failover, breakers)."""
+"""OpenAI-compatible LLM gateway (step 3: tiers, auto routing, context guard)."""
 
 from __future__ import annotations
 
@@ -15,10 +15,11 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from gateway.breaker import CircuitBreaker
-from gateway.config import Settings, load_settings
+from gateway.config import AUTO, MODEL_NAMES, Settings, load_settings
 from gateway.errors import GatewayError, error_body, error_response, internal_error, invalid_request
 from gateway.logs import log_event, log_exception, log_request, setup_logging
 from gateway.router import Attempt, route
+from gateway.routing import classify, estimate_prompt_tokens
 
 # Optional OpenAI params forwarded upstream unchanged (max tokens handled separately).
 FORWARDED_PARAMS = (
@@ -31,9 +32,12 @@ FORWARDED_PARAMS = (
     "user",
     "n",
 )
+# Provider-specific reasoning output removed so every provider returns the same shape.
+REASONING_FIELDS = ("reasoning", "reasoning_content")
 
 REQUEST_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
 NO_PROVIDER = "none"
+MODELS_CREATED = 1_700_000_000
 
 
 # ---------------------------------------------------------------------------
@@ -121,6 +125,7 @@ async def gateway_middleware(request: Request, call_next):
     request.state.log = {}
     request.state.attempts = []
     request.state.served_by = None
+    request.state.extra_headers = {}
 
     try:
         response = await call_next(request)
@@ -142,6 +147,8 @@ async def gateway_middleware(request: Request, call_next):
         response.headers["x-gateway-attempts"] = ",".join(
             f"{a.provider}:{a.result}" for a in attempts
         )
+    for name, value in request.state.extra_headers.items():
+        response.headers[name] = value
 
     fields = {
         "request_id": request_id,
@@ -213,6 +220,8 @@ async def health_providers(request: Request):
         row = {
             "name": p.name,
             "model": p.model,
+            "quality": p.quality,
+            "max_context_tokens": p.max_context_tokens,
             "enabled": p.enabled,
             "disabled_reason": p.disabled_reason,
         }
@@ -222,6 +231,17 @@ async def health_providers(request: Request):
             row.update(state="disabled", reason=None, consecutive_failures=0, retry_in_s=None)
         rows.append(row)
     return {"providers": rows}
+
+
+@app.get("/v1/models")
+async def list_models():
+    return {
+        "object": "list",
+        "data": [
+            {"id": name, "object": "model", "created": MODELS_CREATED, "owned_by": "gateway"}
+            for name in MODEL_NAMES
+        ],
+    }
 
 
 @app.post("/v1/chat/completions")
@@ -234,6 +254,12 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
     if ignored:
         log["ignored_params"] = ignored
 
+    if body.model not in MODEL_NAMES:
+        raise invalid_request(
+            f"Unknown model {body.model!r}. Valid models: {', '.join(MODEL_NAMES)}.",
+            "model_not_found",
+            "model",
+        )
     _reject_unsupported(body)
     max_tokens = _normalize_max_tokens(body)
 
@@ -241,27 +267,63 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
         name: getattr(body, name) for name in FORWARDED_PARAMS if getattr(body, name) is not None
     }
     messages = [m.model_dump(exclude_none=True) for m in body.messages]
+    est_tokens = estimate_prompt_tokens(messages)
+
+    if body.model == AUTO:
+        decision = classify(messages)
+        tier, route_label = decision.tier, f"auto>{decision.tier}:{decision.reason}"
+        log["route_reason"] = decision.reason
+    else:
+        tier, route_label = body.model, f"{body.model}:explicit"
+        log["route_reason"] = "explicit"
+    log["tier"] = tier
+    log["est_prompt_tokens"] = est_tokens
+    request.state.extra_headers["x-gateway-route"] = route_label
 
     result = await route(
         client=request.app.state.client,
-        providers=settings.enabled_providers,
+        providers=settings.tier_providers(tier),
         breakers=request.app.state.breakers,
         messages=messages,
         params=params,
         max_tokens=max_tokens,
+        est_prompt_tokens=est_tokens,
+        output_reserve=max_tokens if max_tokens is not None else settings.default_output_reserve,
         deadline=request.state.start + settings.total_timeout_s,
         attempts=request.state.attempts,
         request_id=request.state.request_id,
     )
 
     data = result.data
-    request.state.served_by = result.provider.name
-    log["upstream_model"] = data.get("model") if isinstance(data.get("model"), str) else result.provider.model
+    provider = result.provider
+    request.state.served_by = provider.name
+
+    degraded = tier == "premium" and provider.quality != "premium"
+    log["degraded"] = degraded
+    if degraded:
+        request.state.extra_headers["x-gateway-degraded"] = "true"
+    if result.truncated:
+        log["truncated"] = True
+        request.state.extra_headers["x-gateway-truncated"] = "context_window"
+
+    log["upstream_model"] = data.get("model") if isinstance(data.get("model"), str) else provider.model
     usage = data.get("usage") or {}
     if isinstance(usage, dict):
         log["prompt_tokens"] = usage.get("prompt_tokens")
         log["completion_tokens"] = usage.get("completion_tokens")
+        details = usage.get("completion_tokens_details")
+        if isinstance(details, dict) and isinstance(details.get("reasoning_tokens"), int):
+            log["reasoning_tokens"] = details["reasoning_tokens"]
+    _strip_reasoning(data)
     return JSONResponse(content=data)
+
+
+def _strip_reasoning(data: dict[str, Any]) -> None:
+    for choice in data.get("choices") or []:
+        message = choice.get("message") if isinstance(choice, dict) else None
+        if isinstance(message, dict):
+            for name in REASONING_FIELDS:
+                message.pop(name, None)
 
 
 def _reject_unsupported(body: ChatCompletionRequest) -> None:

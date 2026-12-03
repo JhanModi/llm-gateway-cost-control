@@ -7,6 +7,8 @@
 #   model             model id sent upstream
 #   max_tokens_param  "max_tokens" or "max_completion_tokens"
 #   timeout_s         per-attempt timeout (also capped by GATEWAY_TOTAL_TIMEOUT_S)
+#   quality           "fast" or "premium" (premium served by fast = degraded)
+#   max_context_tokens  optional; requests that can't fit (prompt + reply reserve) skip it
 #   [providers.extra_body]  optional; merged into the upstream request last,
 #                           so these values win over client params
 
@@ -17,6 +19,8 @@ api_key_env = "GROQ_API_KEY"
 model = "openai/gpt-oss-120b"
 max_tokens_param = "max_completion_tokens"
 timeout_s = 30
+quality = "premium"
+max_context_tokens = 131072   # Groq /models: context_window for openai/gpt-oss-120b
 
 [providers.extra_body]
 # Lowest effort Groq accepts for gpt-oss ("low" | "medium" | "high").
@@ -30,7 +34,20 @@ api_key_env = ""
 model = "qwen3.5:4b"
 max_tokens_param = "max_tokens"
 timeout_s = 60
+quality = "fast"
+# Ollama's runtime context (`ollama ps`), not the model card's 262144.
+max_context_tokens = 4096
 
 [providers.extra_body]
 # Disables qwen3.5 thinking via Ollama's OpenAI endpoint ("think = false" does not).
 reasoning_effort = "none"
+# Keep the model loaded (integer -1 = forever; the string "-1" is rejected).
+keep_alive = -1
+
+# Tiers: ordered provider lists. Failover stays within the tier's list.
+[tiers.fast]
+providers = ["ollama", "groq"]
+
+[tiers.premium]
+providers = ["groq", "ollama"]
+allow_degraded = true   # false: never serve premium from a fast-class provider

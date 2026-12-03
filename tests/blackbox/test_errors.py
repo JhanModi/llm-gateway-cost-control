@@ -109,12 +109,22 @@ def test_upstream_client_error_is_returned_without_failover(client, fake_a, fake
         {"error_message": f"Please reduce the length of the messages. {UPSTREAM_MARKER}"},
     ],
 )
-def test_context_length_error_is_mapped(client, fake_a, fake_b, cfg):
+def test_upstream_context_length_error_fails_over(client, fake_a, fake_b, cfg):
+    # Our estimate said it fits, but a disagrees: b (bigger window) should serve it.
     fake_a.configure(fail_status=400, **cfg)
+    resp = client.post("/v1/chat/completions", json=chat_body())
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["x-gateway-attempts"] == "a:too_long,b:200"
+    assert fake_b.request_count() == 1
+
+
+def test_upstream_context_length_error_everywhere_returns_400(client, fake_a, fake_b):
+    for fake in (fake_a, fake_b):
+        fake.configure(fail_status=400, error_code="context_length_exceeded")
     resp = client.post("/v1/chat/completions", json=chat_body())
     err = assert_error_shape(resp, 400, "context_length_exceeded")
     assert err["type"] == "invalid_request_error"
-    assert fake_b.request_count() == 0
+    assert resp.headers["x-gateway-attempts"] == "a:too_long,b:too_long"
 
 
 def test_raw_upstream_message_is_logged_not_returned(client, gateway, fake_a):

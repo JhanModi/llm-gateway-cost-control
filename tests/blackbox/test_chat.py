@@ -99,7 +99,10 @@ def test_log_line_has_required_fields(client, gateway):
     usage = resp.json()["usage"]
     assert line["level"] == "info"
     assert line["provider"] == "a"
-    assert line["requested_model"] == "gpt-whatever"
+    assert line["requested_model"] == "fast"
+    assert line["tier"] == "fast"
+    assert line["route_reason"] == "explicit"
+    assert isinstance(line["est_prompt_tokens"], int)
     assert line["upstream_model"] == "model-a"
     assert line["status"] == 200
     assert isinstance(line["latency_ms"], int)
@@ -111,7 +114,7 @@ def test_log_line_has_required_fields(client, gateway):
 
 def test_developer_role_is_accepted(client, fake_a):
     body = {
-        "model": "gpt-whatever",
+        "model": "fast",
         "messages": [
             {"role": "developer", "content": "Be terse."},
             {"role": "user", "content": "hi"},

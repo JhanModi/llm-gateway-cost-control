@@ -116,6 +116,7 @@ def test_connect_error_is_served_by_next(fake_b_service, fake_b, tmp_path):
         "base_url": f"http://127.0.0.1:{free_port()}/v1",
         "api_key_env": "",
         "model": "nothing",
+        "quality": "fast",
         "max_tokens_param": "max_tokens",
         # Windows retries a refused localhost connect for ~2s before failing.
         "timeout_s": 10,

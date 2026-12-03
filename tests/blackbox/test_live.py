@@ -41,15 +41,29 @@ def _require_groq_key() -> None:
         pytest.skip("GROQ_API_KEY is not set in the environment or .env")
 
 
-def _chat(url: str, timeout: float = 90) -> httpx.Response:
+SIMPLE_PROMPT = "Reply with the single word: pong"
+COMPLEX_PROMPT = (
+    "Analyze the trade-offs between a monthly and an annual subscription plan for a "
+    "small SaaS company, step by step. Keep it under 120 words."
+)
+
+
+def _chat(url: str, model: str = "fast", prompt: str = SIMPLE_PROMPT, timeout: float = 90):
     return httpx.post(
         f"{url}/v1/chat/completions",
         json={
-            "model": "anything",
-            "messages": [{"role": "user", "content": "Reply with the single word: pong"}],
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
             "max_tokens": 512,  # generous: reasoning tokens count against this budget
         },
         timeout=timeout,
+    )
+
+
+def _default_gateway(tmp_path):
+    # Repo-root providers.toml (GATEWAY_PROVIDERS_FILE unset) and the real .env.
+    return start_service(
+        "gateway.app:app", {}, tmp_path / "gateway.log", drop_env=("GATEWAY_PROVIDERS_FILE",)
     )
 
 
@@ -59,23 +73,46 @@ def _assert_ok(resp: httpx.Response) -> None:
         assert name in resp.headers
     data = resp.json()
     assert data["object"] == "chat.completion"
-    content = data["choices"][0]["message"]["content"]
-    assert isinstance(content, str) and content.strip()
+    message = data["choices"][0]["message"]
+    assert isinstance(message["content"], str) and message["content"].strip()
+    assert "reasoning" not in message and "reasoning_content" not in message
     assert data["usage"]["prompt_tokens"] > 0
     assert data["usage"]["completion_tokens"] > 0
 
 
-def test_live_groq_default_config(tmp_path):
+def test_live_premium_is_groq(tmp_path):
     _require_groq_key()
-    # Default providers.toml from the repo root (GATEWAY_PROVIDERS_FILE unset).
-    svc = start_service(
-        "gateway.app:app", {}, tmp_path / "gateway.log", drop_env=("GATEWAY_PROVIDERS_FILE",)
-    )
+    svc = _default_gateway(tmp_path)
     try:
-        resp = _chat(svc.url)
+        resp = _chat(svc.url, model="premium")
         _assert_ok(resp)
         assert resp.headers["x-gateway-provider"] == "groq"
         assert resp.headers["x-gateway-attempts"] == "groq:200"
+    finally:
+        _stop(svc.process)
+
+
+def test_live_auto_simple_prompt_served_by_ollama(tmp_path):
+    _require_ollama(_repo_provider("ollama")["model"])
+    svc = _default_gateway(tmp_path)
+    try:
+        resp = _chat(svc.url, model="auto", prompt=SIMPLE_PROMPT)
+        _assert_ok(resp)
+        assert resp.headers["x-gateway-route"] == "auto>fast:short_simple"
+        assert resp.headers["x-gateway-provider"] == "ollama"
+    finally:
+        _stop(svc.process)
+
+
+def test_live_auto_complex_prompt_served_by_groq(tmp_path):
+    _require_groq_key()
+    svc = _default_gateway(tmp_path)
+    try:
+        resp = _chat(svc.url, model="auto", prompt=COMPLEX_PROMPT)
+        _assert_ok(resp)
+        assert resp.headers["x-gateway-route"] == "auto>premium:complex_ask"
+        assert resp.headers["x-gateway-provider"] == "groq"
+        assert "x-gateway-degraded" not in resp.headers
     finally:
         _stop(svc.process)
 
