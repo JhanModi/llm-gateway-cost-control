@@ -2,14 +2,21 @@
 
 Controls
 --------
-Environment variables (read at startup):
+Environment variables (read at startup and on reset):
   FAKE_FAIL_STATUS   e.g. 503 or 429: every chat request fails with this status
   FAKE_DELAY_MS      delay every chat request by N milliseconds
 
 Admin endpoints (runtime):
-  POST /admin/config  {"fail_status": 503|429|null, "delay_ms": N, "fail_count": N|null}
-                      fail_count = fail this many times, then succeed (null = always)
-  POST /admin/reset   restore the startup (env) configuration, clear history
+  POST /admin/config  JSON, all fields optional:
+      fail_status    int | null   HTTP status to fail with (null = succeed)
+      fail_count     int | null   fail this many times, then succeed (null = always)
+      delay_ms       int          delay before responding
+      error_message  str | null   message in the error body (default includes MARKER)
+      error_code     str | null   error.code in the error body
+      retry_after    str | null   Retry-After header on failures (default: none)
+      invalid_json   bool         reply 200 with a non-JSON body
+  POST /admin/reset          restore the startup (env) configuration, zero the stats
+  GET  /admin/stats          {"request_count": N}
   GET  /admin/last_request   body + headers of the last chat request received
 """
 
@@ -23,10 +30,13 @@ import os
 from typing import Any
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
 FAKE_CREATED = 1_700_000_000  # fixed timestamp keeps responses deterministic
+# Appears in every default error message, so tests can prove the gateway never
+# passes upstream error text through to clients.
+MARKER = "FAKE-UPSTREAM-DETAIL"
 
 
 def _env_int(name: str) -> int | None:
@@ -34,26 +44,31 @@ def _env_int(name: str) -> int | None:
     return int(raw) if raw else None
 
 
+class AdminConfig(BaseModel):
+    fail_status: int | None = None
+    fail_count: int | None = None
+    delay_ms: int = 0
+    error_message: str | None = None
+    error_code: str | None = None
+    retry_after: str | None = None
+    invalid_json: bool = False
+
+
 class State:
     def __init__(self) -> None:
         self.reset()
 
     def reset(self) -> None:
-        self.fail_status: int | None = _env_int("FAKE_FAIL_STATUS")
-        self.delay_ms: int = _env_int("FAKE_DELAY_MS") or 0
-        self.fail_count: int | None = None
+        self.config = AdminConfig(
+            fail_status=_env_int("FAKE_FAIL_STATUS"),
+            delay_ms=_env_int("FAKE_DELAY_MS") or 0,
+        )
         self.last_request: dict[str, Any] | None = None
-        self.request_count: int = 0
+        self.request_count = 0
 
 
 state = State()
 app = FastAPI(title="Fake OpenAI provider", docs_url=None, redoc_url=None)
-
-
-class AdminConfig(BaseModel):
-    fail_status: int | None = None
-    delay_ms: int = 0
-    fail_count: int | None = None
 
 
 def estimate_tokens(text: str) -> int:
@@ -65,13 +80,11 @@ def _content_text(content: Any) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return " ".join(
-            part.get("text", "") for part in content if isinstance(part, dict)
-        )
+        return " ".join(part.get("text", "") for part in content if isinstance(part, dict))
     return ""
 
 
-def _error(status: int, message: str, type_: str, code: str, headers=None) -> JSONResponse:
+def _error(status: int, message: str, type_: str, code: str | None, headers=None) -> JSONResponse:
     return JSONResponse(
         status_code=status,
         content={"error": {"message": message, "type": type_, "param": None, "code": code}},
@@ -86,9 +99,7 @@ async def health():
 
 @app.post("/admin/config")
 async def admin_config(cfg: AdminConfig):
-    state.fail_status = cfg.fail_status
-    state.delay_ms = cfg.delay_ms
-    state.fail_count = cfg.fail_count
+    state.config = cfg
     return {"ok": True}
 
 
@@ -98,9 +109,25 @@ async def admin_reset():
     return {"ok": True}
 
 
+@app.get("/admin/stats")
+async def admin_stats():
+    return {"request_count": state.request_count}
+
+
 @app.get("/admin/last_request")
 async def admin_last_request():
     return {"request_count": state.request_count, "last_request": state.last_request}
+
+
+def _should_fail(cfg: AdminConfig) -> bool:
+    if cfg.fail_status is None:
+        return False
+    if cfg.fail_count is None:
+        return True
+    if cfg.fail_count > 0:
+        cfg.fail_count -= 1
+        return True
+    return False
 
 
 @app.post("/v1/chat/completions")
@@ -113,22 +140,23 @@ async def chat_completions(request: Request):
 
     state.request_count += 1
     state.last_request = {"body": body, "headers": dict(request.headers)}
+    cfg = state.config
 
-    if state.delay_ms > 0:
-        await asyncio.sleep(state.delay_ms / 1000)
+    if cfg.delay_ms > 0:
+        await asyncio.sleep(cfg.delay_ms / 1000)
 
-    if state.fail_status is not None and (state.fail_count is None or state.fail_count > 0):
-        if state.fail_count is not None:
-            state.fail_count -= 1
-        status = state.fail_status
-        if status == 429:
-            return _error(
-                429, "Rate limit reached (fake).", "rate_limit_error", "rate_limit_exceeded",
-                headers={"Retry-After": "1"},
-            )
-        return _error(
-            status, f"Fake provider failure (HTTP {status}).", "server_error", "fake_failure"
+    if _should_fail(cfg):
+        status = cfg.fail_status
+        message = cfg.error_message or f"Fake provider failure (HTTP {status}). {MARKER}"
+        headers = {"Retry-After": cfg.retry_after} if cfg.retry_after is not None else None
+        type_ = "rate_limit_error" if status == 429 else (
+            "invalid_request_error" if 400 <= status < 500 else "server_error"
         )
+        code = cfg.error_code or ("rate_limit_exceeded" if status == 429 else "fake_failure")
+        return _error(status, message, type_, code, headers)
+
+    if cfg.invalid_json:
+        return PlainTextResponse(f"<html>not json {MARKER}</html>", status_code=200)
 
     messages = body.get("messages") or []
     if not isinstance(messages, list) or not messages:

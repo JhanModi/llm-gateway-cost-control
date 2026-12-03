@@ -26,6 +26,11 @@ Built in small, numbered steps.
 ## Secrets
 - Secrets live in `.env` only. `.env` is in `.gitignore`. Keep `.env.example`
   up to date (no real values).
+- **Ask before editing `.env`.** Never print secret values.
+
+## Upstream errors
+- Upstream error messages are never returned to clients. Log them with the
+  `request_id`; return the gateway's own message and code.
 
 ## Definition of done (every step)
 - All tests passing (actually run them — never claim done without running).

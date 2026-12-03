@@ -1,4 +1,4 @@
-"""Black-box fixtures: run fake_provider and the gateway as real local processes.
+"""Black-box fixtures: run fake providers and the gateway as real local processes.
 
 Rule: nothing in this directory may import from `gateway/`. Everything is
 exercised over HTTP (plus reading the gateway's stdout log file).
@@ -15,6 +15,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -22,7 +23,16 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 STARTUP_TIMEOUT_S = 20
 
+# Timing used by the main test gateway. Kept small so timeout tests are quick.
+PROVIDER_TIMEOUT_S = 2
+TOTAL_TIMEOUT_S = 3
+
 _live_processes: list[subprocess.Popen] = []
+
+
+# ---------------------------------------------------------------------------
+# LIVE marker handling
+# ---------------------------------------------------------------------------
 
 
 def _is_live_enabled() -> bool:
@@ -32,10 +42,15 @@ def _is_live_enabled() -> bool:
 def pytest_collection_modifyitems(config, items):
     if _is_live_enabled():
         return
-    skip_live = pytest.mark.skip(reason="live test: set LIVE=1 to run against the real provider")
+    skip_live = pytest.mark.skip(reason="live test: set LIVE=1 to run against real providers")
     for item in items:
         if "live" in item.keywords:
             item.add_marker(skip_live)
+
+
+# ---------------------------------------------------------------------------
+# Process management
+# ---------------------------------------------------------------------------
 
 
 def free_port() -> int:
@@ -50,10 +65,13 @@ class Service:
     log_path: Path
     process: subprocess.Popen
 
+    def log_text(self) -> str:
+        return self.log_path.read_text(encoding="utf-8", errors="replace")
+
     def log_lines(self) -> list[dict]:
         """Parsed JSON log lines written so far (non-JSON lines are skipped)."""
         lines = []
-        for raw in self.log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        for raw in self.log_text().splitlines():
             raw = raw.strip()
             if raw.startswith("{"):
                 try:
@@ -61,6 +79,20 @@ class Service:
                 except ValueError:
                     pass
         return lines
+
+    def wait_for_log(self, predicate, timeout: float = 5.0) -> dict:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for line in self.log_lines():
+                if predicate(line):
+                    return line
+            time.sleep(0.05)
+        raise AssertionError(f"no matching log line in:\n{self.log_text()}")
+
+    def request_log(self, request_id: str) -> dict:
+        return self.wait_for_log(
+            lambda l: l.get("event") == "request" and l.get("request_id") == request_id
+        )
 
 
 def _stop(proc: subprocess.Popen) -> None:
@@ -82,7 +114,9 @@ def _stop_all() -> None:
         _stop(proc)
 
 
-def _start(app: str, env_overrides: dict[str, str], log_path: Path, drop_env=()) -> Service:
+def start_service(
+    app: str, env_overrides: dict[str, str], log_path: Path, drop_env=()
+) -> Service:
     port = free_port()
     env = {k: v for k, v in os.environ.items() if k not in drop_env}
     env.update(env_overrides)
@@ -92,20 +126,19 @@ def _start(app: str, env_overrides: dict[str, str], log_path: Path, drop_env=())
     if sys.platform == "win32":
         creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
 
-    log_file = open(log_path, "w", encoding="utf-8")
-    proc = subprocess.Popen(
-        [
-            sys.executable, "-m", "uvicorn", app,
-            "--host", "127.0.0.1", "--port", str(port),
-            "--no-access-log", "--log-level", "warning",
-        ],
-        cwd=REPO_ROOT,
-        env=env,
-        stdout=log_file,
-        stderr=subprocess.STDOUT,
-        creationflags=creationflags,
-    )
-    log_file.close()  # the child has its own handle
+    with open(log_path, "w", encoding="utf-8") as log_file:
+        proc = subprocess.Popen(
+            [
+                sys.executable, "-m", "uvicorn", app,
+                "--host", "127.0.0.1", "--port", str(port),
+                "--no-access-log", "--log-level", "warning",
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            creationflags=creationflags,
+        )
     _live_processes.append(proc)
 
     url = f"http://127.0.0.1:{port}"
@@ -130,73 +163,199 @@ def _start(app: str, env_overrides: dict[str, str], log_path: Path, drop_env=())
     )
 
 
-FAKE_ENV_VARS = ("FAKE_FAIL_STATUS", "FAKE_DELAY_MS")
-UPSTREAM_ENV_VARS = (
-    "UPSTREAM_BASE_URL",
-    "UPSTREAM_API_KEY",
-    "UPSTREAM_MODEL",
-    "UPSTREAM_PROVIDER_NAME",
-    "UPSTREAM_TIMEOUT_S",
+# ---------------------------------------------------------------------------
+# providers.toml writer (no extra dependency needed for this tiny subset)
+# ---------------------------------------------------------------------------
+
+
+def _toml_value(v: Any) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, str):
+        return json.dumps(v)  # JSON string escaping is valid TOML basic-string syntax
+    if isinstance(v, list):
+        return "[" + ", ".join(_toml_value(x) for x in v) + "]"
+    raise TypeError(f"unsupported TOML value: {v!r}")
+
+
+def write_providers_toml(path: Path, providers: list[dict]) -> Path:
+    out = []
+    for p in providers:
+        out.append("[[providers]]")
+        for k, v in p.items():
+            if k != "extra_body":
+                out.append(f"{k} = {_toml_value(v)}")
+        if p.get("extra_body"):
+            out.append("[providers.extra_body]")
+            for k, v in p["extra_body"].items():
+                out.append(f"{k} = {_toml_value(v)}")
+        out.append("")
+    path.write_text("\n".join(out), encoding="utf-8")
+    return path
+
+
+GATEWAY_ENV_VARS = (
+    "GATEWAY_PROVIDERS_FILE",
+    "GATEWAY_TOTAL_TIMEOUT_S",
+    "GATEWAY_BREAKER_THRESHOLD",
+    "GATEWAY_BREAKER_COOLDOWN_S",
 )
 
-GATEWAY_TIMEOUT_S = 1
+
+def start_gateway(
+    tmp_dir: Path, providers: list[dict], env: dict[str, str] | None = None
+) -> Service:
+    toml_path = write_providers_toml(tmp_dir / "providers.toml", providers)
+    overrides = {"GATEWAY_PROVIDERS_FILE": str(toml_path), **(env or {})}
+    return start_service(
+        "gateway.app:app", overrides, tmp_dir / "gateway.log", drop_env=GATEWAY_ENV_VARS
+    )
+
+
+# ---------------------------------------------------------------------------
+# Fake providers
+# ---------------------------------------------------------------------------
+
+
+class FakeAdmin:
+    def __init__(self, svc: Service) -> None:
+        self.svc = svc
+        self.url = svc.url
+
+    def configure(self, **cfg) -> None:
+        httpx.post(f"{self.url}/admin/config", json=cfg, timeout=5).raise_for_status()
+
+    def reset(self) -> None:
+        httpx.post(f"{self.url}/admin/reset", timeout=5).raise_for_status()
+
+    def request_count(self) -> int:
+        r = httpx.get(f"{self.url}/admin/stats", timeout=5)
+        r.raise_for_status()
+        return r.json()["request_count"]
+
+    def last_request(self) -> dict | None:
+        r = httpx.get(f"{self.url}/admin/last_request", timeout=5)
+        r.raise_for_status()
+        return r.json()["last_request"]
+
+
+FAKE_ENV_VARS = ("FAKE_FAIL_STATUS", "FAKE_DELAY_MS")
+
+
+def _start_fake(tmp_path_factory, name: str) -> Service:
+    log_path = tmp_path_factory.mktemp(f"fake_{name}") / "fake.log"
+    return start_service("fake_provider.app:app", {}, log_path, drop_env=FAKE_ENV_VARS)
 
 
 @pytest.fixture(scope="session")
-def fake_provider(tmp_path_factory):
-    log_path = tmp_path_factory.mktemp("fake") / "fake_provider.log"
-    svc = _start("fake_provider.app:app", {}, log_path, drop_env=FAKE_ENV_VARS)
+def fake_a_service(tmp_path_factory):
+    svc = _start_fake(tmp_path_factory, "a")
     yield svc
     _stop(svc.process)
 
 
 @pytest.fixture(scope="session")
-def gateway(fake_provider, tmp_path_factory):
-    log_path = tmp_path_factory.mktemp("gateway") / "gateway.log"
-    env = {
-        "UPSTREAM_BASE_URL": f"{fake_provider.url}/v1",
-        "UPSTREAM_API_KEY": "test-key",
-        "UPSTREAM_MODEL": "fake-model",
-        "UPSTREAM_PROVIDER_NAME": "fake",
-        "UPSTREAM_TIMEOUT_S": str(GATEWAY_TIMEOUT_S),
-    }
-    svc = _start("gateway.app:app", env, log_path)
+def fake_b_service(tmp_path_factory):
+    svc = _start_fake(tmp_path_factory, "b")
     yield svc
     _stop(svc.process)
-
-
-@pytest.fixture(scope="session")
-def live_gateway(tmp_path_factory):
-    """Gateway configured from the real .env (no UPSTREAM_* overrides)."""
-    log_path = tmp_path_factory.mktemp("live_gateway") / "gateway.log"
-    svc = _start("gateway.app:app", {}, log_path)
-    yield svc
-    _stop(svc.process)
-
-
-@pytest.fixture(autouse=True)
-def _reset_fake_provider(request):
-    if "fake_provider" in request.fixturenames or "gateway" in request.fixturenames:
-        fake = request.getfixturevalue("fake_provider")
-        httpx.post(f"{fake.url}/admin/reset", timeout=5).raise_for_status()
-    yield
 
 
 @pytest.fixture
-def client(gateway):
-    with httpx.Client(base_url=gateway.url, timeout=10) as c:
+def fake_a(fake_a_service) -> FakeAdmin:
+    admin = FakeAdmin(fake_a_service)
+    admin.reset()
+    return admin
+
+
+@pytest.fixture
+def fake_b(fake_b_service) -> FakeAdmin:
+    admin = FakeAdmin(fake_b_service)
+    admin.reset()
+    return admin
+
+
+# Extra body configured on provider b in the main test gateway.
+B_EXTRA_BODY = {"seed": 7, "reasoning_effort": "none"}
+
+
+def provider_a(url: str, **over) -> dict:
+    return {
+        "name": "a",
+        "base_url": f"{url}/v1",
+        "api_key_env": "FAKE_A_KEY",
+        "model": "model-a",
+        "max_tokens_param": "max_tokens",
+        "timeout_s": PROVIDER_TIMEOUT_S,
+        **over,
+    }
+
+
+def provider_b(url: str, **over) -> dict:
+    return {
+        "name": "b",
+        "base_url": f"{url}/v1",
+        "api_key_env": "",
+        "model": "model-b",
+        "max_tokens_param": "max_completion_tokens",
+        "timeout_s": PROVIDER_TIMEOUT_S,
+        "extra_body": B_EXTRA_BODY,
+        **over,
+    }
+
+
+BASE_GATEWAY_ENV = {
+    "FAKE_A_KEY": "key-a",
+    "GATEWAY_TOTAL_TIMEOUT_S": str(TOTAL_TIMEOUT_S),
+}
+
+
+# ---------------------------------------------------------------------------
+# Gateways
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="session")
+def gateway(fake_a_service, fake_b_service, tmp_path_factory):
+    """Main gateway: providers a then b. Breaker effectively disabled so that
+    failures in one test never change routing in another."""
+    svc = start_gateway(
+        tmp_path_factory.mktemp("gateway"),
+        [provider_a(fake_a_service.url), provider_b(fake_b_service.url)],
+        {**BASE_GATEWAY_ENV, "GATEWAY_BREAKER_THRESHOLD": "1000"},
+    )
+    yield svc
+    _stop(svc.process)
+
+
+BREAKER_COOLDOWN_S = 1.0
+
+
+@pytest.fixture
+def breaker_gateway(fake_a_service, fake_b_service, tmp_path):
+    """Fresh gateway per test with a real breaker: threshold 3, cooldown 1s."""
+    svc = start_gateway(
+        tmp_path,
+        [provider_a(fake_a_service.url), provider_b(fake_b_service.url)],
+        {
+            **BASE_GATEWAY_ENV,
+            "GATEWAY_BREAKER_THRESHOLD": "3",
+            "GATEWAY_BREAKER_COOLDOWN_S": str(BREAKER_COOLDOWN_S),
+        },
+    )
+    yield svc
+    _stop(svc.process)
+
+
+@pytest.fixture
+def client(gateway, fake_a, fake_b):
+    with httpx.Client(base_url=gateway.url, timeout=15) as c:
         yield c
 
 
 @pytest.fixture
-def fake_admin(fake_provider):
-    class Admin:
-        def configure(self, **cfg) -> None:
-            httpx.post(f"{fake_provider.url}/admin/config", json=cfg, timeout=5).raise_for_status()
-
-        def last_request(self) -> dict | None:
-            r = httpx.get(f"{fake_provider.url}/admin/last_request", timeout=5)
-            r.raise_for_status()
-            return r.json()["last_request"]
-
-    return Admin()
+def breaker_client(breaker_gateway, fake_a, fake_b):
+    with httpx.Client(base_url=breaker_gateway.url, timeout=15) as c:
+        yield c

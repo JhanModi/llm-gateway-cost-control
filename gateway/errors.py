@@ -16,8 +16,11 @@ class GatewayError(Exception):
         code: str,
         param: str | None = None,
         headers: dict[str, str] | None = None,
+        provider: str | None = None,
     ) -> None:
         super().__init__(message)
+        # The provider that produced this response, if any (for x-gateway-provider).
+        self.provider = provider
         self.status_code = status_code
         self.message = message
         self.type = type_

@@ -11,6 +11,9 @@ GATEWAY_HEADERS = (
     "x-gateway-cache",
 )
 
+# The fake provider puts this in every default error message / invalid body.
+UPSTREAM_MARKER = "FAKE-UPSTREAM-DETAIL"
+
 
 def chat_body(content: str = "Hello, gateway!", **extra) -> dict:
     return {
@@ -20,19 +23,27 @@ def chat_body(content: str = "Hello, gateway!", **extra) -> dict:
     }
 
 
-def assert_gateway_headers(resp: httpx.Response, provider: str = "fake") -> None:
+def assert_gateway_headers(resp: httpx.Response, provider: str | None = None) -> None:
     for name in GATEWAY_HEADERS:
         assert name in resp.headers, f"missing header {name}"
     assert resp.headers["x-gateway-cache"] == "miss"
-    assert resp.headers["x-gateway-provider"] == provider
     assert resp.headers["x-gateway-latency-ms"].isdigit()
     assert resp.headers["x-request-id"]
+    if provider is not None:
+        assert resp.headers["x-gateway-provider"] == provider
+
+
+def assert_no_upstream_text(resp: httpx.Response) -> None:
+    assert UPSTREAM_MARKER not in resp.text
+    for value in resp.headers.values():
+        assert UPSTREAM_MARKER not in value
 
 
 def assert_error_shape(resp: httpx.Response, status: int, code: str | None = None) -> dict:
     assert resp.status_code == status, resp.text
     assert resp.headers["content-type"].startswith("application/json")
     assert "Traceback" not in resp.text
+    assert_no_upstream_text(resp)
     data = resp.json()
     assert set(data) == {"error"}
     err = data["error"]

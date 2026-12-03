@@ -13,6 +13,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "openai==3.54.0",
     "pytest==9.2.0",
 ]
 

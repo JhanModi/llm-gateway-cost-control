@@ -1,4 +1,8 @@
-"""One structured JSON log line per request, written to stdout."""
+"""Structured JSON logging to stdout.
+
+Every request produces exactly one `event: "request"` line. A few other events
+(startup warnings, upstream auth failures) get their own lines.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +11,14 @@ import logging
 import sys
 from datetime import datetime, timezone
 
-_logger = logging.getLogger("gateway.access")
+_logger = logging.getLogger("gateway")
+
+_LEVELS = {
+    "debug": logging.DEBUG,
+    "info": logging.INFO,
+    "warning": logging.WARNING,
+    "error": logging.ERROR,
+}
 
 
 def setup_logging() -> None:
@@ -20,14 +31,22 @@ def setup_logging() -> None:
     _logger.propagate = False
 
 
+def log_event(level: str, event: str, fields: dict) -> None:
+    record = {
+        "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+        "level": level,
+        "event": event,
+        **fields,
+    }
+    _logger.log(_LEVELS[level], json.dumps(record, separators=(",", ":"), default=str))
+
+
 def log_request(fields: dict) -> None:
-    record = {"ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"), **fields}
-    _logger.info(json.dumps(record, separators=(",", ":"), default=str))
-
-
-_error_logger = logging.getLogger("gateway.error")
+    log_event("info", "request", fields)
 
 
 def log_exception(request_id: str) -> None:
     """Log an unexpected exception (with traceback) server-side only."""
-    _error_logger.exception("unhandled error request_id=%s", request_id)
+    _logger.exception(
+        json.dumps({"level": "error", "event": "unhandled_exception", "request_id": request_id})
+    )

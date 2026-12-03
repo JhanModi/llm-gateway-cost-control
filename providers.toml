@@ -1,0 +1,36 @@
+# Upstream providers, tried in this order (list order = failover order).
+#
+# Fields:
+#   name              unique, [a-z0-9_-]; appears in headers and logs
+#   base_url          OpenAI-compatible base URL (ending in /v1)
+#   api_key_env       name of the env var holding the key ("" = no key)
+#   model             model id sent upstream
+#   max_tokens_param  "max_tokens" or "max_completion_tokens"
+#   timeout_s         per-attempt timeout (also capped by GATEWAY_TOTAL_TIMEOUT_S)
+#   [providers.extra_body]  optional; merged into the upstream request last,
+#                           so these values win over client params
+
+[[providers]]
+name = "groq"
+base_url = "https://api.groq.com/openai/v1"
+api_key_env = "GROQ_API_KEY"
+model = "openai/gpt-oss-120b"
+max_tokens_param = "max_completion_tokens"
+timeout_s = 30
+
+[providers.extra_body]
+# Lowest effort Groq accepts for gpt-oss ("low" | "medium" | "high").
+reasoning_effort = "low"
+
+[[providers]]
+name = "ollama"
+# 127.0.0.1, not localhost: on Windows localhost may resolve to IPv6 first.
+base_url = "http://127.0.0.1:11434/v1"
+api_key_env = ""
+model = "qwen3.5:4b"
+max_tokens_param = "max_tokens"
+timeout_s = 60
+
+[providers.extra_body]
+# Disables qwen3.5 thinking via Ollama's OpenAI endpoint ("think = false" does not).
+reasoning_effort = "none"

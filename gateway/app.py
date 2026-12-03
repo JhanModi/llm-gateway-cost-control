@@ -1,4 +1,4 @@
-"""OpenAI-compatible LLM gateway (step 1: single upstream, no streaming)."""
+"""OpenAI-compatible LLM gateway (step 2: multiple providers, failover, breakers)."""
 
 from __future__ import annotations
 
@@ -14,20 +14,15 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from gateway.breaker import CircuitBreaker
 from gateway.config import Settings, load_settings
-from gateway.errors import (
-    GatewayError,
-    error_body,
-    error_response,
-    internal_error,
-    invalid_request,
-)
-from gateway.logs import log_exception, log_request, setup_logging
+from gateway.errors import GatewayError, error_body, error_response, internal_error, invalid_request
+from gateway.logs import log_event, log_exception, log_request, setup_logging
+from gateway.router import Attempt, route
 
-# Optional OpenAI params forwarded upstream unchanged.
+# Optional OpenAI params forwarded upstream unchanged (max tokens handled separately).
 FORWARDED_PARAMS = (
     "temperature",
-    "max_tokens",
     "top_p",
     "stop",
     "seed",
@@ -38,7 +33,7 @@ FORWARDED_PARAMS = (
 )
 
 REQUEST_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
-UPSTREAM_MESSAGE_MAX = 500
+NO_PROVIDER = "none"
 
 
 # ---------------------------------------------------------------------------
@@ -62,6 +57,7 @@ class ChatCompletionRequest(BaseModel):
     messages: list[Message] = Field(min_length=1)
     temperature: float | None = Field(default=None, ge=0, le=2)
     max_tokens: int | None = Field(default=None, gt=0)
+    max_completion_tokens: int | None = Field(default=None, gt=0)
     stream: bool | None = False
 
     # Allowlisted pass-through params.
@@ -88,7 +84,18 @@ async def lifespan(app: FastAPI):
     setup_logging()
     settings = load_settings()
     app.state.settings = settings
-    app.state.client = httpx.AsyncClient(timeout=httpx.Timeout(settings.timeout_s))
+    app.state.breakers = {
+        p.name: CircuitBreaker(settings.breaker_threshold, settings.breaker_cooldown_s)
+        for p in settings.providers
+    }
+    disabled = [
+        {"name": p.name, "reason": p.disabled_reason}
+        for p in settings.providers
+        if not p.enabled
+    ]
+    if disabled:
+        log_event("warning", "providers_disabled", {"providers": disabled})
+    app.state.client = httpx.AsyncClient()
     try:
         yield
     finally:
@@ -107,10 +114,13 @@ def _request_id_from(request: Request) -> str:
 
 @app.middleware("http")
 async def gateway_middleware(request: Request, call_next):
-    start = time.perf_counter()
+    start = time.monotonic()
     request_id = _request_id_from(request)
     request.state.request_id = request_id
+    request.state.start = start
     request.state.log = {}
+    request.state.attempts = []
+    request.state.served_by = None
 
     try:
         response = await call_next(request)
@@ -120,20 +130,24 @@ async def gateway_middleware(request: Request, call_next):
         response = internal_error()
         request.state.log["error_code"] = "internal_error"
 
-    latency_ms = round((time.perf_counter() - start) * 1000)
-    settings: Settings | None = getattr(request.app.state, "settings", None)
-    provider = settings.provider_name if settings else "unknown"
+    latency_ms = round((time.monotonic() - start) * 1000)
+    attempts: list[Attempt] = request.state.attempts
+    served_by: str | None = request.state.served_by
 
     response.headers["x-request-id"] = request_id
-    response.headers["x-gateway-provider"] = provider
+    response.headers["x-gateway-provider"] = served_by or NO_PROVIDER
     response.headers["x-gateway-latency-ms"] = str(latency_ms)
     response.headers["x-gateway-cache"] = "miss"
+    if attempts:
+        response.headers["x-gateway-attempts"] = ",".join(
+            f"{a.provider}:{a.result}" for a in attempts
+        )
 
     fields = {
         "request_id": request_id,
         "method": request.method,
         "path": request.url.path,
-        "provider": provider,
+        "provider": served_by,
         "requested_model": None,
         "upstream_model": None,
         "status": response.status_code,
@@ -142,6 +156,8 @@ async def gateway_middleware(request: Request, call_next):
         "completion_tokens": None,
     }
     fields.update(request.state.log)
+    if attempts:
+        fields["attempts"] = [a.log_dict() for a in attempts]
     log_request(fields)
     return response
 
@@ -154,6 +170,8 @@ async def gateway_middleware(request: Request, call_next):
 @app.exception_handler(GatewayError)
 async def handle_gateway_error(request: Request, exc: GatewayError):
     request.state.log["error_code"] = exc.code
+    if exc.provider:
+        request.state.served_by = exc.provider
     return error_response(exc)
 
 
@@ -186,37 +204,63 @@ async def health():
     return {"status": "ok"}
 
 
+@app.get("/health/providers")
+async def health_providers(request: Request):
+    settings: Settings = request.app.state.settings
+    breakers: dict[str, CircuitBreaker] = request.app.state.breakers
+    rows = []
+    for p in settings.providers:
+        row = {
+            "name": p.name,
+            "model": p.model,
+            "enabled": p.enabled,
+            "disabled_reason": p.disabled_reason,
+        }
+        if p.enabled:
+            row.update(breakers[p.name].snapshot())
+        else:
+            row.update(state="disabled", reason=None, consecutive_failures=0, retry_in_s=None)
+        rows.append(row)
+    return {"providers": rows}
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(body: ChatCompletionRequest, request: Request):
     settings: Settings = request.app.state.settings
-    client: httpx.AsyncClient = request.app.state.client
     log = request.state.log
 
     log["requested_model"] = body.model
-    log["upstream_model"] = settings.upstream_model
     ignored = sorted((body.model_extra or {}).keys())
     if ignored:
         log["ignored_params"] = ignored
 
     _reject_unsupported(body)
+    max_tokens = _normalize_max_tokens(body)
 
-    payload: dict[str, Any] = {
-        "model": settings.upstream_model,
-        "messages": [m.model_dump(exclude_none=True) for m in body.messages],
+    params = {
+        name: getattr(body, name) for name in FORWARDED_PARAMS if getattr(body, name) is not None
     }
-    for name in FORWARDED_PARAMS:
-        value = getattr(body, name)
-        if value is not None:
-            payload[name] = value
+    messages = [m.model_dump(exclude_none=True) for m in body.messages]
 
-    data = await _call_upstream(client, settings, payload)
+    result = await route(
+        client=request.app.state.client,
+        providers=settings.enabled_providers,
+        breakers=request.app.state.breakers,
+        messages=messages,
+        params=params,
+        max_tokens=max_tokens,
+        deadline=request.state.start + settings.total_timeout_s,
+        attempts=request.state.attempts,
+        request_id=request.state.request_id,
+    )
 
+    data = result.data
+    request.state.served_by = result.provider.name
+    log["upstream_model"] = data.get("model") if isinstance(data.get("model"), str) else result.provider.model
     usage = data.get("usage") or {}
     if isinstance(usage, dict):
         log["prompt_tokens"] = usage.get("prompt_tokens")
         log["completion_tokens"] = usage.get("completion_tokens")
-    if isinstance(data.get("model"), str):
-        log["upstream_model"] = data["model"]
     return JSONResponse(content=data)
 
 
@@ -240,95 +284,13 @@ def _reject_unsupported(body: ChatCompletionRequest) -> None:
         )
 
 
-async def _call_upstream(
-    client: httpx.AsyncClient, settings: Settings, payload: dict[str, Any]
-) -> dict[str, Any]:
-    url = f"{settings.upstream_base_url}/chat/completions"
-    headers = {"Authorization": f"Bearer {settings.upstream_api_key}"}
-
-    try:
-        resp = await client.post(url, json=payload, headers=headers)
-    except httpx.TimeoutException:
-        raise GatewayError(
-            504, "The upstream provider timed out.", "upstream_error", "upstream_timeout"
+def _normalize_max_tokens(body: ChatCompletionRequest) -> int | None:
+    a, b = body.max_tokens, body.max_completion_tokens
+    if a is not None and b is not None and a != b:
+        raise invalid_request(
+            "max_tokens and max_completion_tokens were both sent with different values. "
+            "Send only one.",
+            "conflicting_parameters",
+            "max_completion_tokens",
         )
-    except httpx.HTTPError:
-        raise GatewayError(
-            502,
-            "The upstream provider could not be reached.",
-            "upstream_error",
-            "upstream_unavailable",
-        )
-
-    status = resp.status_code
-    if status == 200:
-        try:
-            data = resp.json()
-        except ValueError:
-            data = None
-        if not isinstance(data, dict) or "choices" not in data:
-            raise GatewayError(
-                502,
-                "The upstream provider returned an invalid response.",
-                "upstream_error",
-                "upstream_bad_gateway",
-            )
-        return data
-
-    if status == 429:
-        headers_out = {}
-        if "retry-after" in resp.headers:
-            headers_out["Retry-After"] = resp.headers["retry-after"]
-        raise GatewayError(
-            429,
-            "The upstream provider is rate limiting requests. Retry later.",
-            "rate_limit_error",
-            "rate_limit_exceeded",
-            headers=headers_out,
-        )
-    if status == 503:
-        raise GatewayError(
-            503,
-            "The upstream provider is temporarily unavailable.",
-            "upstream_error",
-            "upstream_unavailable",
-        )
-    if status >= 500:
-        raise GatewayError(
-            502,
-            f"The upstream provider returned an error (HTTP {status}).",
-            "upstream_error",
-            "upstream_bad_gateway",
-        )
-    if status in (401, 403):
-        raise GatewayError(
-            502,
-            "The gateway could not authenticate with the upstream provider.",
-            "upstream_error",
-            "upstream_auth_failed",
-        )
-    if status in (400, 404, 422):
-        detail = _upstream_message(resp)
-        message = "The upstream provider rejected the request."
-        if detail:
-            message = f"{message} {detail}"
-        raise GatewayError(status, message, "invalid_request_error", "upstream_rejected")
-
-    raise GatewayError(
-        502,
-        f"The upstream provider returned an unexpected status (HTTP {status}).",
-        "upstream_error",
-        "upstream_bad_gateway",
-    )
-
-
-def _upstream_message(resp: httpx.Response) -> str | None:
-    try:
-        data = resp.json()
-    except ValueError:
-        return None
-    if isinstance(data, dict):
-        err = data.get("error")
-        if isinstance(err, dict) and isinstance(err.get("message"), str):
-            return err["message"][:UPSTREAM_MESSAGE_MAX]
-    return None
+    return b if b is not None else a
